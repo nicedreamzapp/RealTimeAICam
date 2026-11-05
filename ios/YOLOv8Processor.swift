@@ -14,7 +14,8 @@ private struct PixelBufferBox: @unchecked Sendable { let buffer: CVPixelBuffer }
 
 // ✅ ADD ObservableObject CONFORMANCE
 final class YOLOv8Processor: ObservableObject, @unchecked Sendable {
-    private let model: yolov8n_oiv7
+    private let model: MLModel
+    private let outputName: String
     private let classNames: [String]
     private let metalResizer: MetalImageResizer?
     private let processingLock = NSLock()
@@ -112,13 +113,19 @@ final class YOLOv8Processor: ObservableObject, @unchecked Sendable {
             config.computeUnits = .all
         }
 
-        model = try yolov8n_oiv7(configuration: config)
+        // DetBench (dev-only): -detModel n|m picks the bundled detector; default nano.
+        guard let modelURL = Bundle.main.url(forResource: DetBench.modelResource, withExtension: "mlmodelc") else {
+            throw NSError(domain: "DetBench", code: 1, userInfo: [NSLocalizedDescriptionKey: "missing \(DetBench.modelResource)"])
+        }
+        model = try MLModel(contentsOf: modelURL, configuration: config)
+        outputName = model.modelDescription.outputDescriptionsByName.keys.sorted().first ?? "var_914"
+        DetBench.begin()
         classNames = Self.loadClassNames() ?? Self.generateDefaultClassNames()
 
         // Warm up the model - essential for good performance
         if let dummy = YOLOv8Processor.createDummyPixelBuffer() {
             autoreleasepool {
-                _ = try? model.prediction(image: dummy)
+                _ = try? model.prediction(from: Self.input(dummy))
             }
         }
     }
@@ -170,6 +177,7 @@ final class YOLOv8Processor: ObservableObject, @unchecked Sendable {
                         self.performPeriodicReset()
                     }
 
+                    let benchT0 = CFAbsoluteTimeGetCurrent()
                     let imageWidth = CVPixelBufferGetWidth(px.buffer)
                     let imageHeight = CVPixelBufferGetHeight(px.buffer)
 
@@ -189,8 +197,11 @@ final class YOLOv8Processor: ObservableObject, @unchecked Sendable {
                         CVPixelBufferUnlockBaseAddress(finalBuffer, .readOnly)
                     }
 
-                    guard let output = try? self.model.prediction(image: finalBuffer),
-                          let feature = output.featureValue(for: "var_914"),
+                    let benchT1 = CFAbsoluteTimeGetCurrent()
+                    let output = try? self.model.prediction(from: Self.input(finalBuffer))
+                    let benchT2 = CFAbsoluteTimeGetCurrent()
+                    guard let output,
+                          let feature = output.featureValue(for: self.outputName),
                           let rawOutput = feature.multiArrayValue
                     else {
                         DispatchQueue.main.async { completion(nil) }
@@ -205,6 +216,10 @@ final class YOLOv8Processor: ObservableObject, @unchecked Sendable {
                         filterMode: filterMode,
                         confidenceThreshold: adjustedConfidence
                     )
+                    let benchT3 = CFAbsoluteTimeGetCurrent()
+                    DetBench.frame(predictMs: (benchT2 - benchT1) * 1000,
+                                   stepMs: (benchT3 - benchT0) * 1000,
+                                   count: detections.count)
 
                     DispatchQueue.main.async {
                         completion(detections)
@@ -552,6 +567,12 @@ final class YOLOv8Processor: ObservableObject, @unchecked Sendable {
 
     private static func generateDefaultClassNames() -> [String] {
         (0 ..< 601).map { "Class_\($0)" }
+    }
+
+    private static func input(_ buffer: CVPixelBuffer) -> MLFeatureProvider {
+        // Same input the generated yolov8n_oiv7 wrapper builds ("image").
+        (try? MLDictionaryFeatureProvider(dictionary: ["image": MLFeatureValue(pixelBuffer: buffer)]))
+            ?? MLDictionaryFeatureProvider()
     }
 
     private static func createDummyPixelBuffer() -> CVPixelBuffer? {

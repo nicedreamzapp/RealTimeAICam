@@ -219,7 +219,8 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     // Single source of truth for per-tier performance targets; every
     // restore/reset path must come back to these, not hardcoded values.
     var tierDefaultFrameRate: Int {
-        switch DevicePerf.shared.tier {
+        if let o = DetBench.fpsOverride { return o } // dev-only bench override
+        return switch DevicePerf.shared.tier {
         case .low: 10
         case .mid: 15
         case .high: 20

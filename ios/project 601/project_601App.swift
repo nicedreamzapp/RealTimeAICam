@@ -29,6 +29,7 @@ struct project_601App: App {
                 .preferredColorScheme(.dark)
                 .statusBarHidden(true)
                 .task {
+                    await DetBench.autoOpen() // dev-only, needs -detModel
                     // On-phone photo test: only with the -rtcamPhotoTest launch argument.
                     if #available(iOS 17.0, *), PhotoSetTest.requested { await PhotoSetTest.run() }
                     if #available(iOS 17.0, *), PhotoSetTest.twoAtOnceRequested { await PhotoSetTest.runTwoAtOnce() }
