@@ -270,13 +270,17 @@ struct HomeView: View {
     // MARK: - View Components
 
     private var splashBackground: some View {
+        // Decorative and hidden as a whole: VoiceOver touch exploration landed on this
+        // full-screen picture ("SplashScreen, Screenshot") and read every word on Home
+        // as one block, so no button could be found by touch (AppleVis, 11/12).
         GeometryReader { _ in
-            Image("SplashScreen")
+            Image(decorative: "SplashScreen")
                 .resizable()
                 .scaledToFill()
                 .ignoresSafeArea(.all, edges: .all)
-                .accessibilityHidden(true)
         }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private func englishOCRButton(scale: CGFloat, screenWidth: CGFloat) -> some View {
