@@ -16,7 +16,6 @@ final class HomeTouchExploreUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons[T("Settings")].firstMatch.waitForExistence(timeout: 20), "home did not load")
         sleep(4)
-        print("AXTREE-BEGIN\n\(app.debugDescription)\nAXTREE-END")
         let splash = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] 'splash' OR identifier CONTAINS[c] 'splash'"))
         XCTAssertEqual(splash.count, 0, "the background picture is reachable by VoiceOver")
         try app.performAccessibilityAudit(for: [.elementDetection, .hitRegion, .sufficientElementDescription])
