@@ -33,7 +33,7 @@ This repo: ⭐ **14** stars · models on Hugging Face: [Vision-Narrator-0.8B-4bi
 
 This is a no-holds-barred app for blind and low-vision people, and it keeps getting better with every update. When a better on-device model shows up, we test it on real photos, publish the results in the [living benchmark](benchmarks/), and ship the winner.
 
-**The smartest model your phone can run fast (coming).** On first launch the app runs a short speed check and picks one of four levels: **Sharp** for the newest phones, **Clear** for recent ones, **Balanced** for most phones, and **Quick** for older and budget phones. Every phone works, and newer phones get more detail. You can switch levels any time in settings.
+**The smartest model your phone can run fast (live in iPhone 1.4.3 and Android 1.29).** On first launch the app runs a short speed check and picks the most accurate of four levels it can run in time: **Sharp** for the newest phones, **Clear** for recent ones, **Balanced** for most phones, and **Quick** for older and budget phones. Every phone works, and newer phones get more detail. You can switch levels any time in settings.
 
 **Accuracy first when it matters (coming).** Medicine, money, mail and labels always get the most careful model your phone can run, even if it takes a little longer. Looking around a room stays quick.
 
@@ -56,7 +56,7 @@ This is a no-holds-barred app for blind and low-vision people, and it keeps gett
 </div>
 
 <picture><source media="(max-width: 610px), (min-width: 768px) and (max-width: 895px)" srcset="https://raw.githubusercontent.com/nicedreamzapp/RealTimeAICam/b15505da3532f26d1b783de23d4d2ab89580c94c/assets/readme/s01-banner-m.svg"><source media="(max-width: 1149px)" srcset="https://raw.githubusercontent.com/nicedreamzapp/RealTimeAICam/b15505da3532f26d1b783de23d4d2ab89580c94c/assets/readme/s01-banner-mid.svg"><img src="https://raw.githubusercontent.com/nicedreamzapp/RealTimeAICam/b15505da3532f26d1b783de23d4d2ab89580c94c/assets/readme/s01-banner.svg" width="100%" alt="01. See it work. A 90-second demo and screenshots"></picture>
-<picture><source media="(max-width: 610px), (min-width: 768px) and (max-width: 895px)" srcset="https://raw.githubusercontent.com/nicedreamzapp/RealTimeAICam/b15505da3532f26d1b783de23d4d2ab89580c94c/assets/readme/s01-r1-m.svg"><source media="(max-width: 1149px)" srcset="https://raw.githubusercontent.com/nicedreamzapp/RealTimeAICam/b15505da3532f26d1b783de23d4d2ab89580c94c/assets/readme/s01-r1-mid.svg"><img src="https://raw.githubusercontent.com/nicedreamzapp/RealTimeAICam/b15505da3532f26d1b783de23d4d2ab89580c94c/assets/readme/s01-r1.svg" width="100%" alt="601 object classes, YOLOv8 on Open Images V7. 90 s demo video, all real screen recordings. ~700 MB iPhone download, because the narrator model is inside."></picture>
+<picture><source media="(max-width: 610px), (min-width: 768px) and (max-width: 895px)" srcset="https://raw.githubusercontent.com/nicedreamzapp/RealTimeAICam/b15505da3532f26d1b783de23d4d2ab89580c94c/assets/readme/s01-r1-m.svg"><source media="(max-width: 1149px)" srcset="https://raw.githubusercontent.com/nicedreamzapp/RealTimeAICam/b15505da3532f26d1b783de23d4d2ab89580c94c/assets/readme/s01-r1-mid.svg"><img src="https://raw.githubusercontent.com/nicedreamzapp/RealTimeAICam/b15505da3532f26d1b783de23d4d2ab89580c94c/assets/readme/s01-r1.svg" width="100%" alt="601 object classes, YOLOv8 on Open Images V7. 90 s demo video, all real screen recordings. Large download, because the narrator model is inside; the size depends on the level your phone uses."></picture>
 
 ### 🎬 Watch It Work (90 seconds)
 
@@ -77,7 +77,7 @@ This is a no-holds-barred app for blind and low-vision people, and it keeps gett
 | 🌎 **Translation** | 🐶 **Detection** | 🏠 **Home Screen** | 📱 **App Info** | 📏 **LiDAR Distance** |
 | --- | --- | --- | --- | --- |
 | <img src="./ios/IMG_2169.png" width="140" style="border-radius: 10px;"> | <img src="./ios/IMG_2208.png" width="140" style="border-radius: 10px;"> | <img src="./ios/HomeSCreen1.png" width="140" style="border-radius: 10px;"> | <img src="./ios/IMG_2224.jpeg" width="140" style="border-radius: 10px;"> | <img src="./ios/IMG_2247.png" width="140" style="border-radius: 10px;"> |
-| *Offline translation* | *601 object classes* | *Clean, native UI* | *Lightweight install* | *Pro model depth sensing* |
+| *Offline translation* | *601 object classes* | *Clean, native UI* | *Everything on the phone* | *Pro model depth sensing* |
 
 </div>
 
@@ -236,7 +236,7 @@ graph TB
 
 | Component | Technology | Purpose |
 |---|---|---|
-| 🗣️ **Narrator** | LFM3-Omni-2B by Liquid AI (GGUF IQ2_XS + Q4_K_M vision projector, 735 MB, bundled) · llama.cpp (iOS 1.3.6, Android 1.25; on Android, phones too slow for it use Vision Narrator 0.8B) | Scene and page description |
+| 🗣️ **Narrator** | Four levels, each phone picks the most accurate one it can run in time (iPhone 1.4.3, Android 1.29) · llama.cpp. Score out of 96: **Sharp** LFM3-Omni-2B 8-bit, 2.0 GB, 78.5 · **Clear** LFM3-Omni-2B 3-bit, 1.1 GB, 75.5 · **Balanced** LFM3-Omni-2B 2-bit, 735 MB, 57.5 · **Quick** Vision Narrator 0.8B (my own model), 625 MB, 49 | Scene and page description |
 | 🤖 **Detector** | YOLOv8 (Ultralytics) · YOLOE for Help Me Aim | 601-class object detection, finding a named object |
 | 📖 **Reading** | Apple Vision + Apple Translation (iOS) · Google ML Kit (Android), all on device | Reading text out loud, translating it |
 | 🏗️ **UI** | SwiftUI (iOS) · Jetpack Compose (Android) | Native interface on both |
@@ -292,7 +292,7 @@ conversion tooling included.
 ### 🚀 Getting started
 
 ### 📋 **Requirements**
-- **Device:** iPhone with **iOS 17+** — the download is around **700 MB** because the narrator model is inside the app
+- **Device:** iPhone with **iOS 17+** — the download is large because the narrator model is inside the app; the size depends on the level your phone uses
 - **Android:** Android 8+ for detection and reading; *What's this?* needs Android 9+ on a 64-bit (arm64) phone
 - **Optional:** a LiDAR-equipped iPhone for distance measurement
 - **Development:** macOS with Xcode 16+ (the MLX Swift and swift-transformers packages resolve on first open), or Android Studio for `android/`
