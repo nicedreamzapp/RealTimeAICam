@@ -1372,9 +1372,8 @@ struct HelpMeAimView: View {
             .background(Capsule().fill(Color.black.opacity(0.6)))
             .overlay(Capsule().stroke(Color.white.opacity(0.7), lineWidth: 1.5))
         }
-        .accessibilityElement(children: .ignore)
+        // The Button itself is the one VoiceOver stop (no wrapper element, fix round 12/8).
         .accessibilityLabel(label)
-        .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -1409,10 +1408,9 @@ struct AimBigButton: View {
                 }
             )
         }
-        .accessibilityElement(children: .ignore)
+        // The Button itself is the one VoiceOver stop (no wrapper element, fix round 12/8).
         .accessibilityLabel(label ?? title)
         .accessibilityHint(hint)
-        .accessibilityAddTraits(.isButton)
     }
 }
 
