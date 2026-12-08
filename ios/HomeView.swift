@@ -583,10 +583,10 @@ struct HomeView: View {
         )
         .shadow(color: Color.black.opacity(0.38), radius: 12, y: 5)
         .clipShape(Capsule())
-        .accessibilityElement(children: .ignore)
+        // The Button itself is the one VoiceOver stop (a wrapper element here made a
+        // second, nested "⚙️, SETTINGS" button in the tree, fix round 12/8).
         .accessibilityLabel(L("Settings"))
         .accessibilityHint(L("Models, voice and other settings"))
-        .accessibilityAddTraits(.isButton)
         .accessibilityFocused($settingsFocused)
     }
 
@@ -710,10 +710,10 @@ struct HomeView: View {
         )
         .shadow(color: Color.black.opacity(0.38), radius: 12, y: 5)
         .clipShape(Capsule())
-        .accessibilityElement(children: .ignore)
+        // The Button itself is the one VoiceOver stop (a wrapper element here made a
+        // second, nested "⚙️, SETTINGS" button in the tree, fix round 12/8).
         .accessibilityLabel(L("Info and guide"))
         .accessibilityHint(L("Opens the instructions, including a spoken audio tutorial"))
-        .accessibilityAddTraits(.isButton)
     }
 
     // MARK: - Helper Methods

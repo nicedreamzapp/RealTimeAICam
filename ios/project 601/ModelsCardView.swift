@@ -42,10 +42,10 @@ struct ModelsCardView: View {
         .buttonStyle(.plain)
         .background(RoundedRectangle(cornerRadius: 12).fill(.ultraThinMaterial.opacity(0.3)))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.15), lineWidth: 1))
-        .accessibilityElement(children: .ignore)
+        // The Button itself is the one VoiceOver stop; a wrapper element made a second,
+        // nested Models button (fix round 12/8).
         .accessibilityLabel(L("Models") + ". " + summary)
         .accessibilityHint(L("Double-tap to change which model What's this? uses. You don't need to."))
-        .accessibilityAddTraits(.isButton)
         .sheet(isPresented: $showChooser) { ModelsChooserView() }
         // A picture shared from another app opens over everything; this sheet would hide it.
         .onReceive(SharedImageInbox.shared.$current) { shared in
@@ -358,7 +358,9 @@ struct ModelsChooserView: View {
                 Text(detail).font(.subheadline).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
+            // The row is the one VoiceOver stop and double-tap does this; no second stop.
             actionButton(selected ? nil : .use, perform: pick)
+                .accessibilityHidden(true)
         }
         .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
         .accessibilityElement(children: .ignore)
@@ -393,7 +395,9 @@ struct ModelsChooserView: View {
                 }
             }
             Spacer(minLength: 0)
+            // The row is the one VoiceOver stop and double-tap does this; no second stop.
             actionButton(act) { run(act!, level) }
+                .accessibilityHidden(true)
         }
         .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
         .opacity(status == .tooBig ? 0.55 : 1)
@@ -437,9 +441,10 @@ struct ModelsChooserView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
+        // The Button itself is the one stop: a wrapper element around it gave VoiceOver
+        // two stops per row, "Most accurate." and "Most accurate," (fix round 12/8).
         .accessibilityLabel(title + ". " + detail)
-        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
     // MARK: Actions

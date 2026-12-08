@@ -333,8 +333,10 @@ private struct LiveCamSettingsCard: View {
             .accessibilityAddTraits(.isHeader)
             Toggle(isOn: $words) { Text(L("Words on screen")) }
                 .accessibilityHint(L("Shows what Live Cam says in big words. VoiceOver can read them either way"))
-            Toggle(isOn: $micOff) { Text(L("Microphone off")) }
-                .accessibilityHint(L("Live Cam stops listening; you can type a question instead"))
+            // "Microphone, on/off" reads plainly; "Microphone off, off" did not (fix round 12/8).
+            // Same stored setting: the switch is on while the mic is listening.
+            Toggle(isOn: Binding(get: { !micOff }, set: { micOff = !$0 })) { Text(L("Microphone")) }
+                .accessibilityHint(L("Turn off and Live Cam stops listening; you can type a question instead"))
         }
         .padding()
         .background(RoundedRectangle(cornerRadius: 12).fill(.ultraThinMaterial.opacity(0.3)))

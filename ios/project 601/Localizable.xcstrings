@@ -6172,28 +6172,6 @@
         }
       }
     },
-    "Microphone off" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Micrófono apagado"
-          }
-        }
-      }
-    },
-    "Live Cam stops listening; you can type a question instead" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Live Cam deja de escuchar; puedes escribir una pregunta"
-          }
-        }
-      }
-    },
     "When on, Live Cam checks in after a long quiet. New things it sees are always told." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6256,6 +6234,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "La linterna funciona con la cámara trasera."
+          }
+        }
+      }
+    },
+    "Microphone" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Micrófono"
+          }
+        }
+      }
+    },
+    "Turn off and Live Cam stops listening; you can type a question instead" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apágalo y Live Cam deja de escuchar; puedes escribir una pregunta"
           }
         }
       }

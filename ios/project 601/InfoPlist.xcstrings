@@ -7,13 +7,13 @@
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La app usa la cámara para detectar objetos en tiempo real, leer texto y traducirlo. No se guardan ni se envían imágenes."
+            "value" : "La cámara lee texto en voz alta, describe escenas, anuncia los objetos a tu alrededor y te deja hablar de lo que ve en Live Cam. Todo funciona en este teléfono; no se sube nada."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This app uses the camera to detect objects in real-time, perform OCR text recognition, and translate text. No images are stored or transmitted"
+            "value" : "The camera reads text out loud, describes scenes, announces the objects around you, and lets you talk about what it sees in Live Cam. Everything runs on this phone; nothing is uploaded."
           }
         }
       }

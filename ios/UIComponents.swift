@@ -108,10 +108,10 @@ struct OutlinedText: View {
                 .font(.system(size: fontSize, weight: .bold, design: .default))
                 .foregroundColor(fillColor)
         }
-        // The outline is five stacked copies of the same string. Without this,
-        // VoiceOver reads the text five times over.
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(text)
+        // The outline is five stacked copies of the same string. Accessibility sees one
+        // Text in their place: `.accessibilityElement(children: .ignore)` still left all
+        // five copies in the tree (fix round 12/8), so VoiceOver could meet the word 5 times.
+        .accessibilityRepresentation { Text(text) }
     }
 }
 
