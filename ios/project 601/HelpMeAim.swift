@@ -23,6 +23,9 @@ enum AimSubject: Equatable {
     case face
     case page
     case object(AimVocabulary.Match)
+    /// A thing the object finder has no name for ("wallet"): the describing
+    /// model looks for it instead, slower but never a dead end (2026-11-03).
+    case described(String)
 
     /// "a face", "a picture or page", "a key".
     var spokenName: String {
@@ -30,6 +33,27 @@ enum AimSubject: Equatable {
         case .face: "a face"
         case .page: "a picture or page"
         case let .object(match): AimVocabulary.withArticle(match.spokenName)
+        case let .described(word): AimVocabulary.withArticle(word)
+        }
+    }
+
+    /// The name inside the app's lines, in the app's language: "a key" in English;
+    /// in Spanish the person's own words ("mis llaves") or the translator's
+    /// "una llave" (AimNames), the English word when neither is there yet.
+    var lineName: String {
+        switch self {
+        case .face: L("a face")
+        case .page: L("a picture or page")
+        case let .object(match): AimNames.withArticle(match.spokenName)
+        case let .described(word): AimNames.withArticle(word)
+        }
+    }
+
+    /// Found by a word the person said, so it goes in the recent buttons.
+    var remembersWord: Bool {
+        switch self {
+        case .object, .described: true
+        case .face, .page: false
         }
     }
 
@@ -37,7 +61,7 @@ enum AimSubject: Equatable {
         switch self {
         case .face: .person
         case .page: .page
-        case .object: .whole
+        case .object, .described: .whole
         }
     }
 }
@@ -241,27 +265,30 @@ enum AimSteering {
 // MARK: - Phrases
 
 enum AimPhrases {
+    // Every line here is the app's own and goes through L(): Spanish from the
+    // bundled catalog when the app is Spanish (no translator), English
+    // otherwise. Names inside come from `lineName` / AimNames (2026-11-05).
     static func phrase(for instruction: AimInstruction, subject: AimSubject, faceCount: Int = 1) -> String {
         switch instruction {
-        case .notFound: "I don't see \(subject.spokenName) yet, move the phone slowly"
-        case .moveLeft: "move the phone left"
-        case .moveRight: "move the phone right"
-        case .moveUp: "move the phone up"
-        case .moveDown: "move the phone down"
-        case .moveCloser: "move closer"
-        case .backUp: "back up"
-        case .backUpCutOff: subject == .page ? "back up, the page is cut off" : "back up"
+        case .notFound: L("I don't see %@ yet, move the phone slowly", subject.lineName)
+        case .moveLeft: L("move the phone left")
+        case .moveRight: L("move the phone right")
+        case .moveUp: L("move the phone up")
+        case .moveDown: L("move the phone down")
+        case .moveCloser: L("move closer")
+        case .backUp: L("back up")
+        case .backUpCutOff: subject == .page ? L("back up, the page is cut off") : L("back up")
         case .framed:
             if subject == .face, faceCount > 1 {
-                "got it, \(countWord(faceCount)) faces, hold still"
+                L("got it, %@ faces, hold still", countWord(faceCount))
             } else {
-                "got it, hold still"
+                L("got it, hold still")
             }
         }
     }
 
     static func intro(for subject: AimSubject) -> String {
-        "Looking for \(subject.spokenName). Move the phone slowly. Double tap anywhere to take the picture yourself."
+        L("Looking for %@. Move the phone slowly. Double tap anywhere to take the picture yourself.", subject.lineName)
     }
 
     /// What to say while it still hasn't found the thing, in the order it is
@@ -276,42 +303,47 @@ enum AimPhrases {
     /// than nagging. Kept identical to Android's AimPhrases.searching.
     static func searching(step: Int, for subject: AimSubject) -> String {
         switch step {
-        case 0: "I don't see \(subject.spokenName) yet, move the phone slowly"
-        case 1: "still looking. try holding the phone a little further back"
-        case 2: "still looking. turn slowly, a bit at a time, and give me a moment to catch up"
-        case 3: "still looking. if the light is low, there's a flashlight button at the top of the screen"
-        default: "still looking for \(subject.spokenName). take your time, i'll say the moment i see it"
+        case 0: L("I don't see %@ yet, move the phone slowly", subject.lineName)
+        case 1: L("still looking. try holding the phone a little further back")
+        case 2: L("still looking. turn slowly, a bit at a time, and give me a moment to catch up")
+        case 3: L("still looking. if the light is low, there's a flashlight button at the top of the screen")
+        default: L("still looking for %@. take your time, i'll say the moment i see it", subject.lineName)
         }
     }
 
-    static let lostIt = "lost it"
-    static let pictureTaken = "picture taken"
-    static let savedSuffix = ", saved to your photos"
-    static let notSavedSuffix = ", but I couldn't save it. Allow adding photos in Settings"
+    static var lostIt: String { L("lost it") }
+    /// After the shot with no description: taken, and whether it reached Photos.
+    static func taken(saved: Bool) -> String {
+        saved ? L("picture taken, saved to your photos")
+            : L("picture taken, but I couldn't save it. Allow adding photos in Settings")
+    }
     /// Said the moment the shot is kept, while the vision model looks at it.
-    static let describing = "picture taken. describing it"
+    static var describing: String { L("Picture taken. Describing it") }
     /// After the description is read out: where the photo went, with its words.
-    static let savedWithDescription = "saved to your photos with that description"
-    static let notSavedWithDescription = "I couldn't save it. Allow adding photos in Settings"
-    static let captureFailed = "I couldn't take the picture, try again"
+    static var savedWithDescription: String { L("saved to your photos with that description") }
+    static var notSavedWithDescription: String { L("I couldn't save it. Allow adding photos in Settings") }
+    static var captureFailed: String { L("I couldn't take the picture, try again") }
     // Something Else, round 2 (Matt: "you don't know when to speak, if you
     // need to press the button, or hold it"). The app asks, beeps, and
     // listens by itself; Speak is a single tap for a retry.
-    static let askWhat = "After the beep, say what you're looking for."
-    static let heardNothing = "I didn't hear anything. Tap to Speak to try again, or type it."
-    static let didntCatch = "I didn't catch that. Tap to Speak to try again."
+    static var askWhat: String { L("After the beep, say what you're looking for.") }
+    static var heardNothing: String { L("I didn't hear anything. Tap to Speak to try again, or type it.") }
+    static var didntCatch: String { L("I didn't catch that. Tap to Speak to try again.") }
     /// The retry button: one tap, nothing to hold.
-    static let speakTitle = "Tap to Speak"
-    static let speakLabel = "Tap to speak"
-    static let speakHint = "Then say what you're looking for after the beep"
+    static var speakTitle: String { L("Tap to Speak") }
+    static var speakLabel: String { L("Tap to Speak") }
+    static var speakHint: String { L("Then say what you're looking for after the beep") }
+    /// Digits on screen; the voice says them in its own language.
     static let countdown = ["3", "2", "1"]
 
     static func cantLookFor(_ word: String) -> String {
         let w = word.trimmingCharacters(in: .whitespacesAndNewlines)
-        return w.isEmpty ? didntCatch : "I can't look for \(w) yet"
+        return w.isEmpty ? didntCatch : L("I can't look for %@ yet", AimNames.bare(w))
     }
 
-    static func countWord(_ n: Int) -> String {
+    /// "two" in English; in Spanish the digit, which a Spanish voice says as "dos".
+    static func countWord(_ n: Int, lang: String = AppLang.code) -> String {
+        if lang != AppLang.english { return String(n) }
         let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
         return n >= 0 && n < words.count ? words[n] : "many"
     }
@@ -943,7 +975,16 @@ enum AimPage {
 /// Which way the still is turned (walkaround 2026-09-16: with the phone flat
 /// over a table the level-shot angle is a guess). The app is portrait-only,
 /// so portrait unless gravity clearly says the phone is on its side.
+///
+/// AppleVis user LaBoheme, 2026-11-08: "When I tried to take a picture
+/// landscape, the picture came out sideways." The old rule only believed the
+/// rotation coordinator when it said 0 or 180, but cameras are not all
+/// mounted the same: the iPhone 18's front camera reads 90/270 in landscape
+/// (the iPhone 12's reads 0/180), so its landscape shots were thrown back to
+/// portrait. Now gravity says WHETHER the phone is on its side, and the
+/// coordinator, which knows how each camera is mounted, says which angle.
 enum AimHold {
+    /// The usual upright angle (both cameras on older iPhones).
     static let portraitAngle: CGFloat = 90
     /// |z| above this: lying flat (face up or down).
     static let flatZ: Double = 0.75
@@ -955,14 +996,46 @@ enum AimHold {
         abs(z) < flatZ && abs(x) > sidewaysX && abs(x) > abs(y) + sidewaysLead
     }
 
-    /// `levelAngle` from the rotation coordinator; gravity in g, nil if unknown.
-    static func captureAngle(levelAngle: CGFloat?, gravity: (x: Double, y: Double, z: Double)?) -> CGFloat {
-        guard let levelAngle, let g = gravity, isClearlyLandscape(x: g.x, y: g.y, z: g.z) else {
-            return portraitAngle
+    /// `upright` is this camera's portrait angle; `levelAngle` the
+    /// coordinator's capture angle; gravity in g, nil if unknown.
+    static func captureAngle(levelAngle: CGFloat?, upright: CGFloat = portraitAngle,
+                             gravity: (x: Double, y: Double, z: Double)?, front: Bool = false) -> CGFloat {
+        let up = norm(upright)
+        guard let g = gravity else { return up }
+        // Clearly on its side: a quarter turn from upright, the way gravity
+        // says (back camera: top of the phone to the left is upright - 90;
+        // the front camera faces the other way). Gravity, not the
+        // coordinator, picks the side, so a lagging coordinator mid-turn
+        // can't save it upside down.
+        if isClearlyLandscape(x: g.x, y: g.y, z: g.z) {
+            return norm((g.x < 0) != front ? up - 90 : up + 90)
         }
-        let a = levelAngle.truncatingRemainder(dividingBy: 360)
-        // Only a landscape answer is trusted here.
-        return abs(a) < 1 || abs(a - 180) < 1 ? a : portraitAngle
+        // Held clearly upright: portrait, whatever the coordinator last said.
+        if abs(g.z) < flatZ, g.y < 0, abs(g.y) > abs(g.x) + sidewaysLead { return up }
+        // Flat over a page or loosely tilted: the coordinator keeps the last
+        // clear hold, like the screen does, so the photo matches the screen
+        // (review 2026-11-08: sideways first, then flat, saved portrait).
+        if let levelAngle {
+            let a = norm(levelAngle)
+            if a == norm(up + 90) || a == norm(up - 90) || a == norm(up + 180) { return a }
+        }
+        return up
+    }
+
+    /// This camera's portrait angle, worked back from the coordinator's
+    /// capture angle and gravity (for when the screen is already landscape
+    /// and the preview angle can't say). Nil when the hold is unclear.
+    static func upright(levelAngle: CGFloat, gravity: (x: Double, y: Double, z: Double)?, front: Bool) -> CGFloat? {
+        guard let g = gravity, abs(g.z) < flatZ else { return nil }
+        let a = norm(levelAngle)
+        if g.y < 0, abs(g.y) > abs(g.x) + sidewaysLead { return a }   // held upright
+        guard isClearlyLandscape(x: g.x, y: g.y, z: g.z) else { return nil }
+        return norm((g.x < 0) != front ? a + 90 : a - 90)
+    }
+
+    static func norm(_ a: CGFloat) -> CGFloat {
+        let r = a.rounded().truncatingRemainder(dividingBy: 360)
+        return r < 0 ? r + 360 : r
     }
 }
 
@@ -1089,17 +1162,16 @@ enum AimElsewhere {
     }
 
     static func sentence(subject: AimSubject, things: [String]) -> String {
-        let missing = subject.spokenName
+        let missing = subject.lineName
         guard !things.isEmpty else {
-            return "I don't see \(missing), and nothing else stands out. Try another direction."
+            return L("I don't see %@, and nothing else stands out. Try another direction.", missing)
         }
-        let said = things.map(article)
-        let list: String = switch said.count {
-        case 1: said[0]
-        case 2: "\(said[0]) and \(said[1])"
-        default: said.dropLast().joined(separator: ", ") + " and " + said[said.count - 1]
-        }
-        return "I don't see \(missing). I can see \(list)."
+        let said = things.map { AimNames.inLine($0, article: article($0)) }
+        // "a dog, a laptop and a mirror": the list before the last joined with
+        // commas, then one "and" key, so Spanish says "y".
+        let list = said.count == 1 ? said[0]
+            : L("%@ and %@", said.dropLast().joined(separator: ", "), said[said.count - 1])
+        return L("I don't see %@. I can see %@.", missing, list)
     }
 
     /// Names that count as the target itself (so a dog is not offered when
@@ -1110,6 +1182,8 @@ enum AimElsewhere {
         case .page: return ["document", "paper", "picture", "photo", "picture frame", "photo frame", "poster"]
         case let .object(m):
             return Set(([m.spokenName] + m.classNames).map { spokenName($0) ?? $0.lowercased() })
+        case let .described(word):
+            return [word]
         }
     }
 
@@ -1119,6 +1193,93 @@ enum AimElsewhere {
         let inter = i.width * i.height
         return inter / (a.width * a.height + b.width * b.height - inter)
     }
+}
+
+// MARK: - Looking with the describing model
+
+/// For words the object finder can't name: show the describing model one
+/// frame at a time and ask whether the thing is there and where.
+enum AimAsk {
+    enum Place: Equatable { case left, right, top, bottom, middle }
+
+    struct Reading: Equatable {
+        var found: Bool
+        var place: Place?
+    }
+
+    /// Frames asked about before giving up.
+    static let maxMisses = 8
+    /// Steering turns before taking the picture anyway.
+    static let maxSteers = 4
+
+    static func question(for word: String) -> String {
+        "Is there \(AimVocabulary.withArticle(word)) in this photo? Start your answer with Yes or No. "
+            + "If yes, say where it is in the photo: left, right, top, bottom, or middle."
+    }
+
+    /// Yes/no and where, from the model's answer. Anything unsure counts as no.
+    static func read(_ answer: String?) -> Reading {
+        let a = (answer ?? "").lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = a.split(whereSeparator: { !$0.isLetter }).map(String.init)
+        guard words.first == "yes" else { return Reading(found: false, place: nil) }
+        let has: (String) -> Bool = { words.contains($0) }
+        let place: Place?
+        // "center-left" is left: a side wins over the middle.
+        if has("left"), !has("right") { place = .left }
+        else if has("right"), !has("left") { place = .right }
+        else if has("middle") || has("center") || has("centre") { place = .middle }
+        else if has("top") || has("upper") || has("above") { place = .top }
+        else if has("bottom") || has("lower") || has("below") { place = .bottom }
+        else { place = nil }
+        return Reading(found: true, place: place)
+    }
+
+    /// Which way to move the phone to bring it to the middle.
+    static func steer(_ place: Place) -> String {
+        switch place {
+        case .left: L("It's on the left. Turn the phone a little left.")
+        case .right: L("It's on the right. Turn the phone a little right.")
+        case .top: L("It's near the top. Tilt the phone up a little.")
+        case .bottom: L("It's near the bottom. Tilt the phone down a little.")
+        case .middle: L("It's right in front of you. Hold still.")
+        }
+    }
+
+    /// Asked after the first "yes": the model names what it sees on its own.
+    /// The word in that list means sure; otherwise the yes may be made up
+    /// (a "lighter" in a wallet photo, on-phone test 2026-11-03), so it is
+    /// said as a maybe. Not a gate: inhalers and hearing aids came back as
+    /// "a blue device" and "an earbud" though the yes was right.
+    static let confirmQuestion = "Name the objects you can see in this photo, a few words each."
+
+    static func confirms(_ word: String, in listing: String?) -> Bool {
+        let text = " " + (listing ?? "").lowercased().map { $0.isLetter ? String($0) : " " }.joined() + " "
+        let w = word.lowercased()
+        let forms = [w, w + "s", w + "es", w.hasSuffix("y") ? String(w.dropLast()) + "ies" : w]
+        return forms.contains { text.contains(" \($0) ") }
+    }
+
+    static func intro(for word: String) -> String {
+        L("I don't know %@ by sight, so I'll look closely every few seconds. Point the phone where it might be and move slowly. Double tap anywhere to take the picture yourself.",
+          AimNames.withArticle(word))
+    }
+
+    static func notYet(_ word: String, misses: Int) -> String? {
+        // Every other miss, so it is not a stuck record.
+        guard misses % 2 == 1 else { return nil }
+        let name = AimNames.bare(word)
+        return misses == 1 ? L("No %@ here yet. Turn slowly.", name) : L("Still no %@. Try another spot.", name)
+    }
+
+    static func gaveUp(_ word: String) -> String {
+        L("I couldn't find %@. Point somewhere else and double tap to take a picture, or go back to try another word.",
+          AimNames.withArticle(word))
+    }
+
+    static var found: String { L("Found it. Hold still.") }
+    /// The model said yes but didn't name it on its own: say so, take the
+    /// picture anyway, and the description tells them what it really is.
+    static var foundUnsure: String { L("I think that's it, but I'm not sure. Hold still, I'll take the picture and tell you what it is.") }
 }
 
 // MARK: - Spoken word -> YOLOE class
@@ -1173,6 +1334,60 @@ enum AimVocabulary {
         "mail": ["letter", "envelope"],
         "bill": ["document", "paper", "letter"],
         "page": ["document", "paper"],
+        // Everyday words for things YOLOE names differently (2026-11-03).
+        "headphones": ["earphone", "headset"],
+        "headphone": ["earphone", "headset"],
+        "earphones": ["earphone"],
+        "earbuds": ["earphone"],
+        "earbud": ["earphone"],
+        "airpods": ["earphone"],
+        "sneakers": ["running shoe", "shoe"],
+        "sneaker": ["running shoe", "shoe"],
+        "shoes": ["shoe", "running shoe", "dress shoe", "leather shoe"],
+        "boots": ["boot"],
+        "trash can": ["bin", "waste container", "garbage"],
+        "trash": ["bin", "waste container", "garbage"],
+        "garbage can": ["bin", "waste container", "garbage"],
+        "trash bin": ["bin", "waste container", "garbage"],
+        "wastebasket": ["bin", "waste container"],
+        "outlet": ["socket", "power plugs and sockets", "plug"],
+        "power outlet": ["socket", "power plugs and sockets"],
+        "kid": ["child", "boy", "girl"],
+        "toddler": ["toddler", "child", "baby"],
+        "bike": ["bicycle", "mountain bike"],
+        "refrigerator": ["fridge"],
+        "flashlight": ["torch"],
+        "cane": ["walking cane", "cane"],
+        "white cane": ["walking cane", "cane"],
+        "walking stick": ["walking cane", "cane"],
+        "jewelry": ["jewellery", "necklace", "earring", "ring", "bracelet"],
+        "jewellery": ["jewellery", "necklace", "earring", "ring", "bracelet"],
+        "desk": ["office desk", "writing desk", "computer desk", "table"],
+        "water bottle": ["bottle"],
+        "medicine bottle": ["medicine", "bottle"],
+        "charger": ["charger", "cable", "plug"],
+        "cord": ["cable", "wire"],
+        "cable": ["cable", "wire"],
+        "tissues": ["tissue", "facial tissue holder"],
+        "kleenex": ["tissue", "facial tissue holder"],
+        "toilet": ["toilet bowl", "toilet seat"],
+        "computer": ["laptop", "computer", "desktop computer", "computer monitor"],
+        "monitor": ["computer monitor", "monitor", "television"],
+        "soda": ["soda", "can"],
+        "dog leash": ["leash"],
+        "collar": ["dog collar"],
+        "stove": ["stove", "gas stove", "oven"],
+        // A toy bunny is a "stuffed animal" to YOLOE, never a "bunny", so
+        // asking for one found nothing (Matt, 2026-11-03).
+        "bunny": ["bunny", "rabbit", "easter bunny", "stuffed animal", "stuffed toy"],
+        "rabbit": ["rabbit", "bunny", "easter bunny", "stuffed animal", "stuffed toy"],
+        "teddy bear": ["teddy", "stuffed animal", "stuffed toy"],
+        "teddy": ["teddy", "stuffed animal", "stuffed toy"],
+        "stuffed animal": ["stuffed animal", "stuffed toy", "teddy"],
+        "stuffy": ["stuffed animal", "stuffed toy", "teddy"],
+        "plushie": ["stuffed animal", "stuffed toy", "teddy"],
+        "plush": ["stuffed animal", "stuffed toy", "teddy"],
+        "plush toy": ["stuffed animal", "stuffed toy", "teddy"],
         "person": ["person"],
         "me": ["person", "face"],
         "myself": ["person", "face"],
@@ -1324,5 +1539,124 @@ enum AimRecentTargets {
     static func title(_ word: String) -> String {
         guard let first = word.first else { return word }
         return first.uppercased() + word.dropFirst()
+    }
+}
+
+// MARK: - Which way a line is said
+
+/// How Help Me Aim says one of its own lines (2026-11-05).
+enum AimLineRoute: Equatable {
+    /// Already in this language (from L()): spoken as is, in its voice.
+    case asIs(String)
+    /// An English line put into Your language by Apple's translator first.
+    case translate
+
+    static func pick(appLang: String, yourLanguage: String) -> AimLineRoute {
+        // Spanish app: the bundled Spanish, no translator and no download.
+        if appLang == AppLang.spanish { return .asIs(AppLang.spanish) }
+        return yourLanguage == YourLanguageRules.english ? .asIs(YourLanguageRules.english) : .translate
+    }
+}
+
+// MARK: - Names inside the lines, in the app's language
+
+/// The thing's name inside Help Me Aim's own lines (2026-11-05, Spanish UI).
+/// The lines come from the bundled catalog; the NAME is content: the matching
+/// stays English ("key"), so in a Spanish app the name is said as the person
+/// said it ("mis llaves", which carries its own article and gender) or, when
+/// they used English or a recent button, as Apple's translator gives it
+/// ("una llave", only once Spanish is downloaded). Until then the English word,
+/// never a gap. English apps: exactly the old wording.
+enum AimNames {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var spanish: [String: String] = [:]
+
+    /// "a key" (English) / the Spanish name with its article, else the bare English word.
+    static func withArticle(_ word: String, lang: String = AppLang.code) -> String {
+        inLine(word, article: AimVocabulary.withArticle(word), lang: lang)
+    }
+
+    /// "key" (English) / the Spanish name, else the bare English word.
+    static func bare(_ word: String, lang: String = AppLang.code) -> String {
+        inLine(word, article: word, lang: lang, bareNoun: true)
+    }
+
+    /// `english` is how the English line says it (with or without an article).
+    static func inLine(_ word: String, article english: String, lang: String = AppLang.code, bareNoun: Bool = false) -> String {
+        guard lang == AppLang.spanish else { return english }
+        guard let name = spanishName(word) else { return word }
+        // A line written for the bare noun ("No puedo buscar %@") drops the Spanish article.
+        return bareNoun ? withoutArticle(name) : name
+    }
+
+    /// "una laptop" -> "laptop", "mis llaves" -> "llaves"; a one-word name stays.
+    static func withoutArticle(_ name: String) -> String {
+        let articles: Set<String> = ["un", "una", "unos", "unas", "el", "la", "los", "las", "mi", "mis", "tu", "tus"]
+        let parts = name.split(separator: " ", maxSplits: 1).map(String.init)
+        guard parts.count == 2, articles.contains(parts[0].lowercased()) else { return name }
+        return parts[1]
+    }
+
+    static func spanishName(_ word: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return spanish[word.lowercased()]
+    }
+
+    /// How to say the English `word` in Spanish from now on.
+    static func setSpanish(_ word: String, _ name: String) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        guard !word.isEmpty, !clean.isEmpty else { return }
+        lock.lock(); spanish[word.lowercased()] = clean.lowercased(); lock.unlock()
+    }
+
+    static func forgetAll() {
+        lock.lock(); spanish = [:]; asked = []; lock.unlock()
+    }
+
+    private static let spanishFillers = [
+        "estoy buscando ", "busco ", "buscar ", "búscame ", "buscame ", "encuentra ", "encontrar ",
+        "dónde están ", "donde estan ", "dónde está ", "donde esta ", "quiero ", "una foto de ",
+        "foto de ",
+    ]
+
+    /// What the person said or typed in Spanish, as a name for the lines:
+    /// "busco mis llaves." -> "mis llaves". Articles stay (they carry the gender).
+    static func spanishPhrase(_ said: String) -> String {
+        var s = said.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        while s.contains("  ") { s = s.replacingOccurrences(of: "  ", with: " ") }
+        var changed = true
+        while changed {
+            changed = false
+            for filler in spanishFillers where s.hasPrefix(filler) && s.count > filler.count {
+                s = String(s.dropFirst(filler.count))
+                changed = true
+            }
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private nonisolated(unsafe) static var asked: Set<String> = []
+
+    /// Spanish app: ask the translator once for each English name not known
+    /// yet ("a laptop" -> "una laptop"). Nothing happens without the Spanish
+    /// download; the English word is said meanwhile.
+    static func learn(_ words: [String], translate: @escaping @Sendable (String) async -> String? = {
+        await YourLanguage.translate($0, from: YourLanguageRules.english, to: AppLang.spanish)
+    }) {
+        guard AppLang.isSpanish else { return }
+        for word in words where !word.isEmpty {
+            let key = word.lowercased()
+            lock.lock()
+            let skip = spanish[key] != nil || asked.contains(key)
+            if !skip { asked.insert(key) }
+            lock.unlock()
+            if skip { continue }
+            Task.detached(priority: .utility) {
+                // Asked once per aim (forgetAll clears it), so a missing
+                // download is not retried on every camera frame.
+                if let out = await translate(AimElsewhere.article(key)) { setSpanish(key, out) }
+            }
+        }
     }
 }

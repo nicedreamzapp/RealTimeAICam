@@ -81,21 +81,52 @@ struct AimUprightPhotoTests {
     }
 
     @Test func holdAngleStaysPortraitUnlessClearlySideways() {
-        // Flat on a table, whatever the coordinator last guessed.
-        #expect(AimHold.captureAngle(levelAngle: 0, gravity: (0.05, -0.1, -0.99)) == 90)
-        #expect(AimHold.captureAngle(levelAngle: 180, gravity: (0.3, 0.1, 0.95)) == 90)
+        // Flat on a table: the last clear hold (the screen keeps it too).
+        #expect(AimHold.captureAngle(levelAngle: 0, gravity: (0.05, -0.1, -0.99)) == 0)
+        #expect(AimHold.captureAngle(levelAngle: 180, gravity: (0.3, 0.1, 0.95)) == 180)
+        #expect(AimHold.captureAngle(levelAngle: 90, gravity: (0.05, -0.1, -0.99)) == 90)
         // Upright but the coordinator is stale.
         #expect(AimHold.captureAngle(levelAngle: 0, gravity: (0.1, -0.95, -0.2)) == 90)
-        // Clearly on its side: trust the landscape angle.
+        // Clearly on its side: the coordinator's landscape angle.
         #expect(AimHold.captureAngle(levelAngle: 0, gravity: (-0.95, 0.05, -0.2)) == 0)
         #expect(AimHold.captureAngle(levelAngle: 180, gravity: (0.95, 0.05, -0.2)) == 180)
-        // Diagonal is not "clearly".
-        #expect(AimHold.captureAngle(levelAngle: 0, gravity: (-0.7, -0.6, -0.2)) == 90)
+        // Diagonal is not "clearly": the coordinator's last clear hold.
+        #expect(AimHold.captureAngle(levelAngle: 90, gravity: (-0.7, -0.6, -0.2)) == 90)
+        // Upside down.
+        #expect(AimHold.captureAngle(levelAngle: 270, gravity: (0.05, 0.95, -0.2)) == 270)
         // Unknown.
         #expect(AimHold.captureAngle(levelAngle: nil, gravity: nil) == 90)
         #expect(AimHold.captureAngle(levelAngle: 0, gravity: nil) == 90)
-        // Portrait held on its side can't produce a portrait-only answer.
-        #expect(AimHold.captureAngle(levelAngle: 90, gravity: (-0.95, 0.05, -0.2)) == 90)
+    }
+
+    /// Measured 2026-11-08: iPhone 12 front reads 0 with gravity +x; iPhone 18
+    /// front reads 90 with gravity -x and 270 with +x (it is mounted a quarter
+    /// turn round). Those are trusted, not thrown back to portrait.
+    @Test func landscapeFollowsHowEachCameraIsMounted() {
+        // Mid-turn the coordinator can still be on the old side: gravity wins.
+        #expect(AimHold.captureAngle(levelAngle: 180, gravity: (-0.95, 0.05, -0.2)) == 0)
+        #expect(AimHold.captureAngle(levelAngle: 0, gravity: (0.99, 0.04, 0.14), front: true) == 0)
+        #expect(AimHold.captureAngle(levelAngle: 90, upright: 0, gravity: (-0.98, -0.04, 0.2), front: true) == 90)
+        #expect(AimHold.captureAngle(levelAngle: 270, upright: 0, gravity: (0.98, 0.02, -0.21), front: true) == 270)
+    }
+
+    /// The camera's upright angle, worked back from a landscape hold.
+    @Test func uprightFromALandscapeHold() {
+        #expect(AimHold.upright(levelAngle: 0, gravity: (-0.95, 0.05, -0.2), front: false) == 90)      // back
+        #expect(AimHold.upright(levelAngle: 0, gravity: (0.99, 0.04, 0.14), front: true) == 90)        // iPhone 12 front
+        #expect(AimHold.upright(levelAngle: 270, gravity: (0.98, 0.02, -0.21), front: true) == 0)     // iPhone 18 front
+        #expect(AimHold.upright(levelAngle: 90, gravity: (-0.98, -0.04, 0.2), front: true) == 0)      // iPhone 18 front
+        #expect(AimHold.upright(levelAngle: 0, gravity: (0.1, -0.95, -0.2), front: true) == 0)        // held upright
+        #expect(AimHold.upright(levelAngle: 0, gravity: (0.05, -0.1, -0.99), front: false) == nil)    // flat
+    }
+
+    /// LaBoheme, AppleVis 2026-11-08: if the coordinator still says portrait
+    /// while the phone is clearly on its side, gravity turns it a quarter.
+    @Test func landscapeWhenTheCoordinatorLags() {
+        #expect(AimHold.captureAngle(levelAngle: 90, gravity: (-0.9, 0.1, -0.35)) == 0)
+        #expect(AimHold.captureAngle(levelAngle: 90, gravity: (0.9, -0.1, -0.35)) == 180)
+        #expect(AimHold.captureAngle(levelAngle: nil, gravity: (-0.9, 0.1, -0.35)) == 0)
+        #expect(AimHold.captureAngle(levelAngle: nil, gravity: (-0.9, 0.1, -0.35), front: true) == 180)
     }
 }
 

@@ -29,7 +29,9 @@ import com.mattmacosko.realtimeaicam.detection.YoloDetector
 import com.mattmacosko.realtimeaicam.narrator.NarratorEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -140,6 +142,103 @@ class AimPipeline(
         recentSeen.clear()
         _done.value = null
         _shooting.value = false
+        lookJob?.cancel()
+        if (s is AimSubject.Described) startLooking(s.word, firstWaitMs = 5000)
+    }
+
+    /** True when the describing model is on this phone (Help Me Aim's backup). */
+    fun canDescribe(): Boolean = narrator.hasModel()
+
+    /** This phone's seconds per look with the scene model, or null before the first answer. */
+    fun lookSeconds(): Int? = com.mattmacosko.realtimeaicam.narrator.ModelPicker.estimate(
+        appContext,
+        com.mattmacosko.realtimeaicam.narrator.ModelPicker.level(appContext, com.mattmacosko.realtimeaicam.narrator.PhotoKind.SCENE),
+        com.mattmacosko.realtimeaicam.narrator.PhotoKind.SCENE,
+    )?.let { kotlin.math.round(it).toInt() }
+
+    private var lookJob: Job? = null
+
+    /**
+     * The describing model looks at one photo at a time and steers toward the
+     * thing; a "yes, in the middle" counts down and takes the picture.
+     */
+    private fun startLooking(word: String, firstWaitMs: Long) {
+        lookJob?.cancel()
+        lookJob = scope.launch {
+            delay(firstWaitMs)
+            var misses = 0
+            var steers = 0
+            var sure: Boolean? = null
+            var saidWhyNoPhoto = false
+            while (isActive && misses < AimAsk.MAX_MISSES) {
+                if (_shooting.value || subject !is AimSubject.Described) return@launch
+                val jpeg = (if (AimFake.word != null) AimFake.next() else null) ?: takeOne()
+                if (jpeg == null) {
+                    if (!saidWhyNoPhoto) {
+                        saidWhyNoPhoto = true
+                        Log.w(TAG, "no photo to look at: ${noPhotoWhy ?: "unknown"}")
+                    }
+                    misses++; delay(1000); continue
+                }
+                val answer = withContext(Dispatchers.IO) { askAbout(jpeg, AimAsk.question(word)) }
+                if (!isActive || subject !is AimSubject.Described || _shooting.value) return@launch
+                Log.i(TAG, "[ask] $word -> $answer")
+                val r = AimAsk.read(answer)
+                if (r.found) {
+                    misses = 0
+                    if (sure == null) {
+                        val listing = withContext(Dispatchers.IO) { askAbout(jpeg, AimAsk.CONFIRM_QUESTION) }
+                        if (!isActive) return@launch
+                        sure = AimAsk.confirms(word, listing)
+                        Log.i(TAG, "[ask] confirm $word sure=$sure -> $listing")
+                    }
+                    val place = r.place
+                    if (place == null || place == AimAsk.Place.MIDDLE || steers >= AimAsk.MAX_STEERS) {
+                        val line = if (sure == true) AimAsk.FOUND else AimAsk.FOUND_UNSURE
+                        _spoken.value = line
+                        Log.i(TAG, "SAY $line")
+                        speaker.speakAndWait(line, timeoutMs = 8000)
+                        if (isActive && subject is AimSubject.Described) countdownAndShoot()
+                        return@launch
+                    }
+                    steers++
+                    val line = AimAsk.steer(place)
+                    _spoken.value = line
+                    Log.i(TAG, "SAY $line")
+                    speaker.speakAndWait(line, timeoutMs = 6000)
+                } else {
+                    misses++
+                    AimAsk.notYet(word, misses)?.let {
+                        _spoken.value = it
+                        Log.i(TAG, "SAY $it")
+                        speaker.speakAndWait(it, timeoutMs = 5000)
+                    }
+                }
+                delay(1200)
+            }
+            if (isActive && subject is AimSubject.Described && !_shooting.value) {
+                val line = AimAsk.gaveUp(word)
+                _spoken.value = line
+                speaker.speak(line)
+            }
+        }
+    }
+
+    /** Blocking. The describing model's answer to [question] about [jpeg]. */
+    private fun askAbout(jpeg: ByteArray, question: String): String? = try {
+        val raw = java.io.File(appContext.cacheDir, "aim-ask-raw.jpg").apply { writeBytes(jpeg) }
+        val shot = java.io.File(appContext.cacheDir, "aim-ask.jpg")
+        if (com.mattmacosko.realtimeaicam.ui.prepareShot(raw, shot) == null) {
+            null
+        } else {
+            narrator.select(com.mattmacosko.realtimeaicam.narrator.ModelPicker.level(
+                appContext, com.mattmacosko.realtimeaicam.narrator.PhotoKind.SCENE))
+            val sized = com.mattmacosko.realtimeaicam.ui.sizedForModel(appContext, shot, false)
+            narrator.describe(sized, question, com.mattmacosko.realtimeaicam.narrator.NarratorPrompt.ASK).trim().ifBlank { null }
+        }
+    } catch (t: Throwable) {
+        Log.e(TAG, "ask failed", t)
+        null
     }
 
     fun start(owner: LifecycleOwner, previewView: PreviewView) {
@@ -164,6 +263,9 @@ class AimPipeline(
                     CameraSelector.DEFAULT_BACK_CAMERA
                 }
                 camera = p.bindToLifecycle(owner, selector, preview, analysis, imageCapture)
+                (subject as? AimSubject.Described)?.let {
+                    if (lookJob?.isActive != true && !_shooting.value) startLooking(it.word, firstWaitMs = 2000)
+                }
                 // A rebind drops the torch, so put it back if it was on.
                 if (_torchOn.value && !_isFront.value) camera?.cameraControl?.enableTorch(true)
             } catch (e: Exception) {
@@ -174,13 +276,15 @@ class AimPipeline(
 
     /**
      * Flashlight. Only the back camera has one, same as the iPhone, and the app
-     * says "flashlight on" / "flashlight off" in those exact words.
+     * says "flashlight on" / "flashlight off" in those exact words (in the app's language).
      */
     fun toggleTorch(): String {
         val on = !_torchOn.value && !_isFront.value
         _torchOn.value = on
         camera?.cameraControl?.enableTorch(on)
-        return if (on) "flashlight on" else "flashlight off"
+        return com.mattmacosko.realtimeaicam.AppLang.str(
+            if (on) com.mattmacosko.realtimeaicam.R.string.g_aim_flashlight_on else com.mattmacosko.realtimeaicam.R.string.g_aim_flashlight_off,
+        )
     }
 
     fun setTorch(on: Boolean) {
@@ -201,10 +305,14 @@ class AimPipeline(
         val owner = boundOwner
         val preview = boundPreview
         if (owner != null && preview != null) start(owner, preview)
-        return if (_isFront.value) "front camera" else "back camera"
+        return com.mattmacosko.realtimeaicam.AppLang.str(
+            if (_isFront.value) com.mattmacosko.realtimeaicam.R.string.g_aim_front_camera else com.mattmacosko.realtimeaicam.R.string.g_aim_back_camera,
+        )
     }
 
     fun stop() {
+        lookJob?.cancel()
+        lookJob = null
         provider?.unbindAll()
         camera = null
     }
@@ -234,6 +342,8 @@ class AimPipeline(
             if (now - lastFrameAt < MIN_FRAME_GAP_MS || _shooting.value) return
             lastFrameAt = now
             val s = subject ?: return
+            // The describing model does the looking; no detector frames.
+            if (s is AimSubject.Described) return
             val c = coach ?: return
             val rotation = image.imageInfo.rotationDegrees
             val bitmap = image.toBitmap()
@@ -353,7 +463,19 @@ class AimPipeline(
         }
     }
 
+    /** Why the last takeOne() came back empty, logged once per look (2026-11-04). */
+    @Volatile private var noPhotoWhy: String? = null
+
     private suspend fun takeOne(): ByteArray? = withContext(Dispatchers.IO) {
+        if (AimFake.word != null) {
+            return@withContext AimFake.last().also {
+                if (it == null) noPhotoWhy = "test photos: 0 frames in ${AimFake.dirs}"
+            }
+        }
+        if (camera == null) {
+            noPhotoWhy = "camera not bound"
+            return@withContext null
+        }
         val out = ByteArrayOutputStream()
         var result: ByteArray? = null
         val latch = java.util.concurrent.CountDownLatch(1)
@@ -377,11 +499,14 @@ class AimPipeline(
 
                 override fun onError(exception: ImageCaptureException) {
                     Log.e(TAG, "capture failed", exception)
+                    noPhotoWhy = "capture failed: ${exception.message}"
                     latch.countDown()
                 }
             },
         )
-        latch.await(6, java.util.concurrent.TimeUnit.SECONDS)
+        if (!latch.await(6, java.util.concurrent.TimeUnit.SECONDS)) {
+            noPhotoWhy = "capture timed out after 6 s (camera unbound or busy)"
+        }
         result
     }
 
@@ -402,7 +527,7 @@ class AimPipeline(
         val scored = frames.map { AimBurst.Frame(box, it.second) }
         val index = AimBurst.pick(scored, s.framing) ?: 0
         val jpeg = frames[index].first
-        val savedUri = withContext(Dispatchers.IO) { saveOne(jpeg, box, s) }
+        val savedUri = if (AimFake.word != null) null else withContext(Dispatchers.IO) { saveOne(jpeg, box, s) }
         val saved = savedUri != null
         _lastPhoto.value = withContext(Dispatchers.IO) {
             // A small copy for the Picture Taken screen; the full one is in the
@@ -433,17 +558,75 @@ class AimPipeline(
         }
         // Taking another or leaving must not be talked over.
         if (shot != shotNumber) return
-        val line = if (description != null) {
-            description + " " + AimPhrases.capitalized(
-                if (saved) AimPhrases.savedWithDescription else AimPhrases.notSavedWithDescription,
-            ) + "."
-        } else {
-            AimPhrases.capitalized(
-                AimPhrases.pictureTaken + if (saved) AimPhrases.savedSuffix else AimPhrases.notSavedSuffix,
-            )
+        val savedLine = AimPhrases.capitalized(
+            if (saved) AimPhrases.savedWithDescription else AimPhrases.notSavedWithDescription,
+        )
+        val app = com.mattmacosko.realtimeaicam.AppLang.code()
+        if (description != null && app != com.mattmacosko.realtimeaicam.AppLang.ENGLISH) {
+            // Spanish app (2026-11-05): the saved line is already Spanish, the description is
+            // the model's English (content). Put the description into the same language when
+            // that pack is on the phone and say both as one line in one voice; otherwise the
+            // description is said in its own language and the saved line after it.
+            val said = if (speaker.outputLanguage() == app) {
+                withContext(Dispatchers.IO) {
+                    com.mattmacosko.realtimeaicam.translation.YourLanguage.translateBlocking(description, "en", app)
+                }
+            } else {
+                null
+            }
+            if (shot != shotNumber) return
+            if (said != null) {
+                val line = "$said $savedLine."
+                Log.i(TAG, "SAY $line")
+                _spoken.value = line
+                speaker.speakIn(line, app, result = true)
+                _done.value = line
+            } else {
+                val line = "$description $savedLine."
+                Log.i(TAG, "SAY $line")
+                _spoken.value = line
+                _done.value = line
+                val aloud = appContext.getSharedPreferences("rtcam", Context.MODE_PRIVATE)
+                    .getBoolean("speakAnswersAloud", true)
+                if (aloud) {
+                    speaker.speakResult(description)
+                    sayWhenQuiet("$savedLine.", shot)
+                } else {
+                    // TalkBack reads it in the person's own voice: one announcement, nothing cut off.
+                    speaker.speakResult(line)
+                }
+            }
+            return
         }
-        say(line)
+        val line = if (description != null) {
+            "$description $savedLine."
+        } else {
+            AimPhrases.capitalized(AimPhrases.pictureTaken(saved))
+        }
+        Log.i(TAG, "SAY $line")
+        _spoken.value = line
+        // A description read to the end is a success moment for the rating card.
+        if (description != null) speaker.speakResult(line) else speaker.speak(line)
         _done.value = line
+    }
+
+    /**
+     * Say an app line once the voice has finished the line before it (a description in
+     * another language). Gives up waiting after a while so the line is never lost, and stays
+     * quiet if another shot was started meanwhile.
+     */
+    private suspend fun sayWhenQuiet(line: String, shot: Int) {
+        val start = SystemClock.elapsedRealtime()
+        // The description may still be in the translator: wait for the voice to start...
+        // While the description is still in the translator, keep waiting (a cold first translation
+        // takes seconds; speaking now would drop it). Once nothing is translating, give the voice
+        // a moment to start, so a description that never comes is not long silence.
+        while (!speaker.speakingNow.value && SystemClock.elapsedRealtime() - start < 30_000 &&
+            (speaker.translating.value != null || SystemClock.elapsedRealtime() - start < 4_000)) delay(50)
+        // ...and to finish.
+        while (speaker.speakingNow.value && SystemClock.elapsedRealtime() - start < 180_000) delay(100)
+        if (shot != shotNumber) return
+        speaker.speak(line)
     }
 
     /** Aim at the same thing again (iOS "Take Another"). */
@@ -553,3 +736,60 @@ class AimPipeline(
 }
 
 fun nowSeconds(): Double = SystemClock.elapsedRealtime() / 1000.0
+
+
+/**
+ * Test builds only: `-e aimFakeFind <word>` opens Help Me Aim on that word and
+ * feeds the .jpg files in files/photo-test/flow, in order, as the camera, one photo per
+ * look (the last one repeats, and is the burst). Nothing is saved to the
+ * gallery. Lets a phone walk the describing-model flow unaimed (2026-11-03).
+ */
+object AimFake {
+    @Volatile var word: String? = null
+        private set
+    private var frames: List<ByteArray> = emptyList()
+    private var shown = 0
+
+    /** Where setUp looked, for the log line when no frames load. */
+    @Volatile var dirs: String = ""
+        private set
+
+    /**
+     * Reads files/photo-test/flow FIRST (push with `adb shell run-as <pkg>`):
+     * on Android 13 files adb-pushed into the external app dir belong to the
+     * shell user and the app gets Permission denied. Falls back to the
+     * external dir (older phones). 2026-11-04.
+     */
+    fun setUp(context: android.content.Context, word: String) {
+        val candidates = listOfNotNull(
+            java.io.File(context.filesDir, "photo-test/flow"),
+            context.getExternalFilesDir(null)?.let { java.io.File(it, "photo-test/flow") },
+        )
+        dirs = candidates.joinToString(" or ") { it.path }
+        var loaded: List<ByteArray> = emptyList()
+        var from = "none"
+        for (dir in candidates) {
+            val files = (dir.listFiles() ?: emptyArray()).filter { it.name.endsWith(".jpg") }
+                .sortedBy { it.name }
+            val bytes = files.mapNotNull { f ->
+                try { f.readBytes() } catch (e: Exception) {
+                    android.util.Log.w("AimPipeline", "AimFake: cannot read ${f.path}: ${e.message}")
+                    null
+                }
+            }
+            if (bytes.isNotEmpty()) { loaded = bytes; from = dir.path; break }
+        }
+        frames = loaded
+        android.util.Log.i("AimPipeline", "AimFake: ${frames.size} frames from $from (looked in $dirs)")
+        shown = 0
+        this.word = word
+    }
+
+    @Synchronized fun next(): ByteArray? {
+        if (frames.isEmpty()) return null
+        return frames[minOf(shown++, frames.size - 1)]
+    }
+
+    @Synchronized fun last(): ByteArray? =
+        if (frames.isEmpty()) null else frames[minOf(maxOf(shown - 1, 0), frames.size - 1)]
+}

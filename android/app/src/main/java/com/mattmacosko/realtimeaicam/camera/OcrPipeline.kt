@@ -29,7 +29,11 @@ import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.google.mlkit.vision.text.TextRecognizer
+import com.mattmacosko.realtimeaicam.AppLang
+import com.mattmacosko.realtimeaicam.R
 import com.mattmacosko.realtimeaicam.translation.ReaderLanguage
+import com.mattmacosko.realtimeaicam.translation.ScriptReader
 import com.mattmacosko.realtimeaicam.translation.ReaderLanguages
 import com.mattmacosko.realtimeaicam.translation.SpanishIdiomPrepass
 import com.mattmacosko.realtimeaicam.translation.SpanishTranslationEngine
@@ -87,12 +91,75 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
     /** Shown in the text card instead of the page while a language pack is needed or downloading. */
     val notice = MutableStateFlow<String?>(null)
 
+    /**
+     * The picked language's reader is not on the phone: the card offers the download and a tap
+     * on it starts it ([downloadReader]). Nothing is fetched before that tap (Matt 2026-11-04).
+     */
+    val readerOffer = MutableStateFlow(false)
+    /** The reader download is running. */
+    val readerDownloading = MutableStateFlow(false)
+
+    /**
+     * What reads camera frames right now. Latin is the built-in reader; the other seven
+     * languages get theirs once it is on the phone. Null = no reader yet (frames are skipped).
+     * Touched on analysisExecutor, swapped through [setFrameReader].
+     */
+    private sealed class FrameReader {
+        object Latin : FrameReader()
+        class MlKit(val reader: ScriptReader, val recognizer: TextRecognizer) : FrameReader()
+        class Tess(val reader: ScriptReader, val page: PageReader) : FrameReader()
+    }
+    @Volatile private var frameReader: FrameReader? = FrameReader.Latin
+    /** Created only to ask Play services whether it is on the phone, or to read once it is. */
+    private var mlKitRecognizer: Pair<ScriptReader, TextRecognizer>? = null
+
+    /** Test builds only: read this picture instead of the camera (`-e readTestImage <path>`). */
+    @Volatile var testImage: android.graphics.Bitmap? = null
+
     // Google's translator for the current language. Touched only on workExecutor.
     private var mlTranslator: Translator? = null
     private var mlTranslatorCode: String? = null
 
     val recognizedText = MutableStateFlow("")
     val translatedText = MutableStateFlow<String?>(null)
+    /** The language [translatedText] is in ("en" unless Your language is in use). */
+    @Volatile private var translatedLang = "en"
+
+    /**
+     * Your language (2026-11-04): the language results are spoken in. English unless the person
+     * picked another and its pack is on the phone (and a voice can say it).
+     */
+    fun outputLanguage(): String = speaker.outputLanguage()
+
+    /** English page, Your language not English: each page is translated into it as it is read. */
+    private fun localizingEnglish(): Boolean = !isSpanish && outputLanguage() != "en"
+
+    /** The camera found text. English pages are translated into Your language when that is on. */
+    private fun onRecognized(text: String) {
+        if (text == recognizedText.value) return
+        recognizedText.value = text
+        if (isSpanish) return
+        val to = outputLanguage()
+        if (to == "en") { if (translatedText.value != null) translatedText.value = null; return }
+        translatedText.value = null
+        com.mattmacosko.realtimeaicam.translation.YourLanguage.translateAsync(text, "en", to) { out ->
+            if (out != null && recognizedText.value == text && !isSpanish) {
+                translatedLang = to
+                translatedText.value = out
+                Log.i(TAG, "read en>$to: ${out.take(80)}")
+            }
+        }
+    }
+
+    /** What to say for the current page, and the language it is in; null while it is still being translated. */
+    private fun currentReading(): Pair<String, String>? {
+        translatedText.value?.let { return it to translatedLang }
+        if (localizingEnglish()) return null
+        val src = recognizedText.value
+        // A page already in Your language is just read, in a voice for it.
+        val lang = if (isSpanish && sourceLanguage.value.code == outputLanguage()) sourceLanguage.value.code else "en"
+        return src to lang
+    }
     val isTranslating = MutableStateFlow(false)
     val showTranslationPopup = MutableStateFlow(false)
     val engineReady = MutableStateFlow(sharedEngine?.isLoaded == true)
@@ -202,6 +269,7 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
             }
         }, ContextCompat.getMainExecutor(appContext))
         setAutoTicking(readingMode.value == ReadingMode.AUTO)
+        refreshReader(speak = false)
     }
 
     fun stop() {
@@ -219,9 +287,16 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
         stop()
         speaker.shutdown()
         // After any frame already on the analysis thread, not underneath it.
-        analysisExecutor.execute { recognizer.close() }
+        analysisExecutor.execute {
+            recognizer.close()
+            (frameReader as? FrameReader.Tess)?.page?.close()
+            frameReader = null
+        }
         analysisExecutor.shutdown()
-        workExecutor.execute { mlTranslator?.close(); mlTranslator = null }
+        workExecutor.execute {
+            mlTranslator?.close(); mlTranslator = null
+            mlKitRecognizer?.second?.close(); mlKitRecognizer = null
+        }
         workExecutor.shutdown()
     }
 
@@ -244,11 +319,14 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
         speaker.stop()
         recognizedText.value = ""
         translatedText.value = null
+        translatedLang = "en"
         isTranslating.value = false
         showTranslationPopup.value = false
         notice.value = null
         frozen.value = false
         autoGate.reset()
+        // The download offer stays on the card until it is taken or the language changes.
+        readingLanguage()?.let { if (readerOffer.value) notice.value = ReaderLanguages.offerLine(it.displayName) }
     }
 
     // ---- Reading mode: Tap to read / Auto read / Mute ----
@@ -291,13 +369,13 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
         val now = SystemClock.elapsedRealtime()
         if (speaker.speakingNow.value) quietUntil = maxOf(quietUntil, now + AFTER_SPEECH_GAP_MS)
         if (notice.value != null || isTranslating.value) return
-        val candidate = translatedText.value ?: recognizedText.value
+        val (candidate, lang) = currentReading() ?: return
         if (candidate.isBlank()) return
         autoGate.observe(candidate, now)
         val line = autoGate.due(now, busy = speaker.speakingNow.value || now < quietUntil) ?: return
         autoGate.markSpoken(line, now)
-        Log.i(TAG, "auto read: ${line.length} chars")
-        speaker.speak(line)
+        Log.i(TAG, "auto read: ${line.length} chars ($lang)")
+        speaker.speakIn(line, lang, result = true)
         holdAutoFor(line)
     }
 
@@ -306,29 +384,163 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
         if (lang == sourceLanguage.value) return
         prefs.edit().putString("translateFrom", lang.code).apply()
         sourceLanguage.value = lang
+        readerOffer.value = false
         reset()
+        refreshReader(speak = true)
+    }
+
+    /** The language this screen reads frames in: English mode always reads Latin. */
+    private fun readingLanguage(): ReaderLanguage? = if (isSpanish) sourceLanguage.value else null
+
+    private fun mlKitRecognizerFor(reader: ScriptReader): TextRecognizer {
+        mlKitRecognizer?.let { if (it.first == reader) return it.second }
+        mlKitRecognizer?.second?.close()
+        return ScriptReaders.mlKitRecognizer(reader).also { mlKitRecognizer = reader to it }
+    }
+
+    /** Swap what reads frames, closing a Tesseract reader on the thread that uses it. */
+    private fun setFrameReader(next: FrameReader?) {
+        analysisExecutor.execute {
+            val old = frameReader
+            frameReader = next
+            if (old is FrameReader.Tess && old !== next) old.page.close()
+        }
+    }
+
+    /**
+     * Point frame reading at the picked language. If its reader is not on the phone, the card
+     * offers the download; nothing downloads here. [speak] says the offer (the pill moved).
+     */
+    private fun refreshReader(speak: Boolean) {
+        val lang = readingLanguage()
+        if (lang == null || !lang.needsReaderDownload) {
+            readerOffer.value = false
+            setFrameReader(FrameReader.Latin)
+            return
+        }
+        setFrameReader(null)
+        if (readerDownloading.value) return
+        workExecutor.execute {
+            if (readingLanguage() != lang) return@execute
+            if (ScriptReaders.isReady(appContext, lang.reader)) {
+                readerOffer.value = false
+                openReader(lang)
+            } else {
+                Log.i(TAG, "${lang.name} reader not on the phone: offering the download")
+                readerOffer.value = true
+                val offer = ReaderLanguages.offerLine(lang.displayName)
+                if (speak) showNotice(offer) else notice.value = offer
+            }
+        }
+    }
+
+    /** Runs on workExecutor once the reader is on the phone. */
+    private fun openReader(lang: ReaderLanguage) {
+        try {
+            val next = if (lang.reader.isTesseract) {
+                FrameReader.Tess(lang.reader, ScriptReaders.openTesseract(appContext, lang.reader))
+            } else {
+                FrameReader.MlKit(lang.reader, mlKitRecognizerFor(lang.reader))
+            }
+            if (readingLanguage() == lang) setFrameReader(next) else (next as? FrameReader.Tess)?.page?.close()
+            Log.i(TAG, "${lang.name} reader open")
+        } catch (t: Throwable) {
+            Log.e(TAG, "${lang.name} reader failed to open", t)
+            showNotice(AppLang.str(R.string.f_reader_start_failed, lang.nameInSentence))
+        }
+    }
+
+    /**
+     * The person tapped the card to get the picked language's reader: download it (and the
+     * language's translation pack in the same go), then start reading. [activity] lets Play
+     * ask for confirmation if it ever wants to.
+     */
+    fun downloadReader(activity: android.app.Activity?) {
+        val lang = readingLanguage() ?: return
+        if (!lang.needsReaderDownload || readerDownloading.value || !readerOffer.value) return
+        if (!isOnline()) {
+            showNotice(ReaderLanguages.offlineLine(lang.displayName))
+            return
+        }
+        readerOffer.value = false
+        readerDownloading.value = true
+        val first = ReaderLanguages.downloadLine(lang.nameInSentence)
+        showNotice(first)
+        workExecutor.execute {
+            try {
+                var shown = -1
+                ScriptReaders.install(appContext, activity, lang.reader) { p ->
+                    val pct = ((p ?: 0f) * 100).toInt().coerceIn(0, 100)
+                    if (pct / 5 != shown / 5) {
+                        shown = pct
+                        notice.value = "$first $pct%"
+                    }
+                }
+                // The translation pack too, so the first page translates without a second wait.
+                Tasks.await(
+                    translatorFor(lang.code).downloadModelIfNeeded(DownloadConditions.Builder().build()),
+                    5, TimeUnit.MINUTES,
+                )
+                readerDownloading.value = false
+                Log.i(TAG, "${lang.name} reader downloaded")
+                if (readingLanguage() == lang) {
+                    openReader(lang)
+                    val ready = ReaderLanguages.readyLine(lang.displayName)
+                    showNotice(ready)
+                    mainHandler.postDelayed({ if (notice.value == ready) notice.value = null }, 3_000)
+                } else {
+                    refreshReader(speak = false) // the pill moved on while this downloaded
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "${lang.name} reader download failed", e)
+                readerDownloading.value = false
+                if (readingLanguage() != lang) { refreshReader(speak = false); return@execute }
+                readerOffer.value = true
+                showNotice(
+                    if (isOnline()) AppLang.str(R.string.f_reader_dl_failed, lang.displayName)
+                    else ReaderLanguages.offlineLine(lang.displayName)
+                )
+            }
+        }
     }
 
     /** Translate the current text into English. */
     fun translate() {
         val text = recognizedText.value
-        if (text.isBlank() || isTranslating.value) return
+        if (text.isBlank() || isTranslating.value || readerOffer.value || readerDownloading.value) return
         notice.value = null
         isTranslating.value = true
         frozen.value = true // pause OCR during + after translation (iOS)
         val lang = sourceLanguage.value
         val spanish = lang.code == ReaderLanguages.spanish.code
+        // Your language: the page goes into it instead of English (pill "French → Spanish").
+        val target = outputLanguage()
         workExecutor.execute {
-            val result = if (spanish && spanishDownloadFailed) {
+            var resultLang = "en"
+            val result = if (target != "en" && target == lang.code) {
+                // The page is already in Your language: nothing to translate, just read it.
+                resultLang = target
+                text
+            } else if (target != "en") {
+                val english = if (spanish && spanishDownloadFailed) translateWithDictionary(text)
+                    else translateWithGoogle(text, lang, spanish)
+                // Straight from the page's language when its pack is here (better than via English).
+                val yl = com.mattmacosko.realtimeaicam.translation.YourLanguage
+                val direct = if (isPackHere(lang.code)) yl.translateLinesBlocking(
+                    ReaderLanguages.translationUnits(lang, text).joinToString("\n"), lang.code, target) else null
+                val viaEnglish = if (direct == null && english != null) yl.translateLinesBlocking(english, "en", target) else null
+                (direct ?: viaEnglish)?.also { resultLang = target } ?: english
+            } else if (spanish && spanishDownloadFailed) {
                 translateWithDictionary(text)
             } else {
                 translateWithGoogle(text, lang, spanish)
             }
+            Log.i(TAG, "translate ${lang.code}>$resultLang (wanted $target)")
             isTranslating.value = false
             if (result != null) {
                 notice.value = null
+                translatedLang = resultLang
                 translatedText.value = result
-                com.mattmacosko.realtimeaicam.RatePrompt.noteResult(appContext)
                 showTranslationPopup.value = true
             } else {
                 frozen.value = false // nothing to show, keep reading the page
@@ -352,17 +564,17 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
                 if (spanish) {
                     // Say it even offline (iOS announces before trying): the person learns the
                     // better translation is one download away, and still gets English now.
-                    showNotice(ReaderLanguages.downloadLine(lang.name))
+                    showNotice(ReaderLanguages.downloadLine(lang.nameInSentence))
                     if (!isOnline()) {
                         spanishDownloadFailed = true
                         Log.i(TAG, "Spanish pack not on the phone and offline: dictionary")
                         return translateWithDictionary(text)
                     }
                 } else if (!isOnline()) {
-                    showNotice("${lang.name} needs a one-time download from Google. Connect to the internet once, then it works offline.")
+                    showNotice(AppLang.str(R.string.f_pack_offline, lang.displayName))
                     return null
                 } else {
-                    showNotice(ReaderLanguages.downloadLine(lang.name))
+                    showNotice(ReaderLanguages.downloadLine(lang.nameInSentence))
                 }
                 downloading = true
                 Tasks.await(
@@ -380,7 +592,7 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
                 val units = SpanishTranslationEngine.translationUnits(text).joinToString("\n")
                 SpanishIdiomPrepass.translate(units) { translateLines(translator, it) }
             } else {
-                translateLines(translator, text)
+                translateLines(translator, text, lang)
             }
             english.ifBlank { null } ?: if (spanish) translateWithDictionary(text) else text
         } catch (e: Exception) {
@@ -389,16 +601,22 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
                 if (downloading) spanishDownloadFailed = true
                 translateWithDictionary(text)
             } else {
-                showNotice("${lang.name} couldn't be translated just now. Please try again.")
+                showNotice(AppLang.str(R.string.f_translate_failed, lang.nameInSentence))
                 null
             }
         }
     }
 
-    /** The built-in Spanish engine (fallback). Loads it on first use. Runs on workExecutor. */
-    private fun translateWithDictionary(text: String): String {
-        val engine = dictionaryEngine()
-            ?: return "Translation data couldn't load. Please close and reopen the app."
+    /**
+     * The built-in Spanish engine (fallback). Loads it on first use. Runs on workExecutor.
+     * If it can't load, the reason is shown and said as the app's own line (in the app's
+     * language, in a voice for it) and null comes back: it is not a translation to read out.
+     */
+    private fun translateWithDictionary(text: String): String? {
+        val engine = dictionaryEngine() ?: run {
+            showNotice(AppLang.str(R.string.f_dictionary_failed))
+            return null
+        }
         return try {
             // Translate the lines, not one run-on: a sign's lines are separate
             // phrases, and the engine reordered words across them (iOS 2026-09-16).
@@ -436,8 +654,8 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
         return t
     }
 
-    private fun translateLines(translator: Translator, text: String): String =
-        SpanishTranslationEngine.translationUnits(text)
+    private fun translateLines(translator: Translator, text: String, lang: ReaderLanguage = ReaderLanguages.spanish): String =
+        ReaderLanguages.translationUnits(lang, text)
             .map { Tasks.await(translator.translate(it)).trim() }
             .filter { it.isNotEmpty() }
             .joinToString("\n")
@@ -452,6 +670,12 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
             holdAutoFor(message)
         }
     }
+
+    /** The page language's translation pack is on the phone (asks Google; never downloads). */
+    private fun isPackHere(code: String): Boolean = try {
+        Tasks.await(RemoteModelManager.getInstance().isModelDownloaded(TranslateRemoteModel.Builder(code).build()))
+            .also { if (it) com.mattmacosko.realtimeaicam.translation.YourLanguage.readyPacks.value += code }
+    } catch (_: Exception) { false }
 
     private fun isOnline(): Boolean {
         val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return false
@@ -469,10 +693,21 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
             speaker.stop()
             return
         }
-        val toSpeak = translatedText.value ?: recognizedText.value
+        val reading = currentReading()
+        if (reading == null) {
+            // English page still being put into Your language: translate it now, then read it.
+            val src = recognizedText.value
+            val to = outputLanguage()
+            if (src.isBlank()) return
+            com.mattmacosko.realtimeaicam.translation.YourLanguage.translateAsync(src, "en", to) { out ->
+                speaker.speakIn(out ?: src, if (out != null) to else "en", result = true)
+                autoGate.markSpoken(out ?: src, SystemClock.elapsedRealtime())
+            }
+            return
+        }
+        val (toSpeak, lang) = reading
         if (toSpeak.isNotBlank()) {
-            com.mattmacosko.realtimeaicam.RatePrompt.noteResult(appContext)
-            speaker.speak(toSpeak)
+            speaker.speakIn(toSpeak, lang, result = true)
             // Read by hand: Auto read won't say the same page again right after.
             autoGate.markSpoken(toSpeak, SystemClock.elapsedRealtime())
             holdAutoFor(toSpeak)
@@ -485,7 +720,8 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
     private fun analyze(image: ImageProxy) {
         val media = image.image
         val now = SystemClock.elapsedRealtime()
-        if (media == null || busy || frozen.value || isTranslating.value ||
+        val reader = frameReader
+        if (media == null || busy || frozen.value || isTranslating.value || reader == null ||
             now - lastProcessed < MIN_INTERVAL_MS
         ) {
             image.close()
@@ -493,12 +729,30 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
         }
         busy = true
         lastProcessed = now
-        val input = InputImage.fromMediaImage(media, image.imageInfo.rotationDegrees)
-        recognizer.process(input)
+        val test = testImage
+        if (reader is FrameReader.Tess) {
+            // Tesseract is synchronous; this is the analysis thread, and KEEP_ONLY_LATEST drops
+            // the frames that arrive meanwhile.
+            try {
+                val bitmap = test ?: frameBitmap(image)
+                val text = reader.page.read(bitmap).trim()
+                if (!frozen.value && text.isNotEmpty()) mainHandler.post { if (!frozen.value) onRecognized(text) }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Tesseract read failed", t)
+            } finally {
+                busy = false
+                image.close()
+            }
+            return
+        }
+        val input = if (test != null) InputImage.fromBitmap(test, 0)
+            else InputImage.fromMediaImage(media, image.imageInfo.rotationDegrees)
+        val client = if (reader is FrameReader.MlKit) reader.recognizer else recognizer
+        client.process(input)
             .addOnSuccessListener { result ->
                 if (!frozen.value) {
                     val text = result.text.trim()
-                    if (text.isNotEmpty()) recognizedText.value = text
+                    if (text.isNotEmpty()) onRecognized(text)
                 }
             }
             .addOnFailureListener { e -> Log.w(TAG, "OCR failed", e) }
@@ -506,5 +760,15 @@ class OcrPipeline(context: Context, val isSpanish: Boolean) {
                 busy = false
                 image.close()
             }
+    }
+
+    /** The camera frame upright, no bigger than 1600 px on its long side (Tesseract's input). */
+    private fun frameBitmap(image: ImageProxy): android.graphics.Bitmap {
+        val raw = image.toBitmap()
+        val rotation = image.imageInfo.rotationDegrees
+        val scale = minOf(1f, 1600f / maxOf(raw.width, raw.height))
+        if (rotation == 0 && scale >= 1f) return raw
+        val m = android.graphics.Matrix().apply { postRotate(rotation.toFloat()); postScale(scale, scale) }
+        return android.graphics.Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
     }
 }

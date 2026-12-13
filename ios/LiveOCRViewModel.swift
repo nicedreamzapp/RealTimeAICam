@@ -70,9 +70,12 @@ struct TranslateLanguage: Equatable {
     let vision: [String]  // Vision recognitionLanguages
 
     static let spanish = TranslateLanguage(code: "es", name: "Spanish", vision: ["es-ES", "es"])
+    /// An English page translated into Your language (2026-11-04). Only used when
+    /// Your language isn't English; never in the pill's list of page languages.
+    static let english = TranslateLanguage(code: "en", name: "English", vision: ["en-US"])
 
     /// Languages both Vision can read and Apple's translator can turn into English.
-    private static let appleCandidates: [TranslateLanguage] = [
+    static let appleCandidates: [TranslateLanguage] = [
         .init(code: "fr", name: "French", vision: ["fr-FR"]),
         .init(code: "de", name: "German", vision: ["de-DE"]),
         .init(code: "it", name: "Italian", vision: ["it-IT"]),
@@ -99,13 +102,24 @@ struct TranslateLanguage: Equatable {
         return [spanish] + appleCandidates.filter { readable.contains($0.vision[0]) }
     }()
 
-    /// Said (and shown) the first time a language downloads. Same words on Android.
-    static func downloadLine(_ name: String) -> String {
-        "Downloading \(name), one time only. After that it works offline."
+    /// All 17 Read languages, whatever this phone supports (Your language's list).
+    static var all: [TranslateLanguage] { [spanish] + appleCandidates }
+
+    /// The name shown and said, in the app's language ("Spanish" / "Español"). `name` stays
+    /// English: it is the key other code (and Your language's list) works with.
+    var displayName: String { YourLanguageRules.name(code) }
+    /// The name inside a sentence ("en español"; English keeps "Spanish").
+    var nameInSentence: String { YourLanguageRules.nameInSentence(code) }
+
+    /// Said (and shown) the first time a language downloads, in the app's language.
+    /// Same words on Android.
+    static func downloadLine(_ language: TranslateLanguage) -> String {
+        L("Downloading %@, one time only. After that it works offline.", language.nameInSentence)
     }
 
     static func named(_ code: String) -> TranslateLanguage {
-        available.first { $0.code == code } ?? spanish
+        if code == english.code { return english }
+        return available.first { $0.code == code } ?? spanish
     }
 }
 
@@ -133,6 +147,8 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
     let cameraManager = ZoomCameraManager()
 
     private let speechSynthesizer = AVSpeechSynthesizer()
+    /// The app's voice is talking right now (Read's opening hint waits for it).
+    var isSpeakingNow: Bool { speechSynthesizer.isSpeaking }
     private var textRecognitionRequest: VNRecognizeTextRequest?
     private var lastProcessedTime = Date()
     private var currentLanguage: [String]?
@@ -252,6 +268,15 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
     /// Non-nil while a request is waiting on Apple's translator; observed by
     /// LiveOCRView's translationTask modifier (iOS 18+ only).
     @Published var appleTranslationRequest: String?
+    /// The language the translation goes INTO: Your language when it is on the
+    /// phone, else English (2026-11-04). Read once per request.
+    private(set) var translationTarget = YourLanguageRules.english
+    /// The language `translatedText` is in, so it is spoken with a matching voice.
+    @Published private(set) var translatedLanguage = YourLanguageRules.english
+    /// Set by the screen for text it speaks that isn't the translation (What's this? answers).
+    var nextSpeechLanguage: String?
+    /// The utterance whose end counts as a success for the rating prompt.
+    private var ratedUtterance: AVSpeechUtterance?
     /// Apple's Spanish download was declined or failed (offline) this launch:
     /// go straight to the dictionary instead of asking again on every scan.
     static var spanishDownloadDeclined = false
@@ -273,11 +298,34 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
         guard !recognizedText.isEmpty else { completion(false); return }
         isFrozen = true
         let text = recognizedText
+        translationTarget = YourLanguage.activeCode
+
+        // The page is already in Your language: nothing to translate.
+        if sourceLanguage.code == translationTarget {
+            translatedText = text
+            translatedLanguage = translationTarget
+            isTranslated = true
+            completion(true)
+            return
+        }
+
+        #if DEBUG
+        // Simulator UI tests (-rtcamFakeTranslator): Apple's translator can't run there.
+        if YourLanguageTranslator.isFake, translationTarget != YourLanguageRules.english {
+            translatedText = text.components(separatedBy: "\n").map {
+                $0.isEmpty ? $0 : YourLanguageTranslator.fakeTranslate($0, from: sourceLanguage.code, to: translationTarget)
+            }.joined(separator: "\n")
+            translatedLanguage = translationTarget
+            isTranslated = true
+            completion(true)
+            return
+        }
+        #endif
 
         // Every language goes to Apple's translator on iOS 18+ (LiveOCRView's
         // translationTask takes over). Spanish falls back to the dictionary.
         if #available(iOS 18.0, *) {
-            if sourceLanguage == .spanish, Self.spanishDownloadDeclined {
+            if sourceLanguage == .spanish, Self.spanishDownloadDeclined, translationTarget == YourLanguageRules.english {
                 translateWithEngine(text, completion: completion)
                 return
             }
@@ -287,7 +335,7 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
         }
         if sourceLanguage != .spanish {
             pendingAppleCompletion = completion
-            completeAppleTranslation(nil, failure: "\(sourceLanguage.name) needs iOS 18 or later.")
+            completeAppleTranslation(nil, failure: L("%@ needs iOS 18 or later.", sourceLanguage.nameInSentence))
             return
         }
         translateWithEngine(text, completion: completion)
@@ -303,13 +351,16 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
 
         if let result, !result.isEmpty {
             translatedText = result
+            translatedLanguage = translationTarget
             isTranslated = true
             completion?(true)
         } else if sourceLanguage != .spanish {
             // No rule engine to fall back on for these. Put the reason where the
-            // translation would be, so the speak button says it out loud.
+            // translation would be, so the speak button says it out loud: the app's
+            // own words, so in the app's language and its voice.
             translatedText = failure
-                ?? "Couldn't translate this \(sourceLanguage.name) text. Try again."
+                ?? L("Couldn't translate this %@ text. Try again.", sourceLanguage.nameInSentence)
+            translatedLanguage = AppLang.code
             isTranslated = true
             completion?(true)
         } else if let requested {
@@ -335,7 +386,8 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
 
             guard engine.isReady() else {
                 await MainActor.run {
-                    self?.translatedText = "Translation data couldn't load. Please close and reopen the app."
+                    self?.translatedText = L("Translation data couldn't load. Please close and reopen the app.")
+                    self?.translatedLanguage = AppLang.code
                     self?.isTranslated = true
                     completion(false)
                 }
@@ -344,6 +396,7 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
 
             // Heavy regex work runs right here on the background executor.
             let translation = engine.translate(text)
+            await MainActor.run { self?.translatedLanguage = YourLanguageRules.english }
             await MainActor.run {
                 self?.translatedText = translation
                 self?.isTranslated = true
@@ -415,11 +468,12 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
     }
 
     /// The one way a sentence reaches the person, whichever voice is doing it.
-    private func announceInstead(_ text: String) {
+    /// Tagged with its language, so VoiceOver reads a Spanish line in Spanish.
+    private func announceInstead(_ text: String, lang: String) {
         guard !text.isEmpty else { return }
         // .announcement is the notification VoiceOver reads in the user's OWN
         // voice and rate, which is the whole point of the setting.
-        UIAccessibility.post(notification: .announcement, argument: text)
+        UIAccessibility.post(notification: .announcement, argument: SpeechManager.voiceOverLine(text, lang: lang))
     }
 
     /// Open the audio route and let the duck ramp settle, ideally long before
@@ -458,7 +512,7 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
     // time, and sound focused and controlled, on the speaker and on AirPods.
 
     private let countdownHaptic = UIImpactFeedbackGenerator(style: .medium)
-    private var countdownUtterances: [AVSpeechUtterance] = []
+    private(set) var countdownUtterances: [AVSpeechUtterance] = []
     private var countdownTask: Task<Void, Never>?
     private var onCountdownFinished: (() -> Void)?
 
@@ -469,7 +523,15 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
     /// The number showing on the button, or nil when no count is running.
     @Published var countdownRemaining: Int?
 
-    private static let countdownWords = [(3, "three"), (2, "two"), (1, "one")]
+    private static let countdownNumbers = [3, 2, 1]
+
+    /// The count's words and their language: the app's language ("tres, dos, uno" in a Spanish
+    /// app), said by a voice for it. With no voice installed for that language the count is
+    /// English, so a Spanish word never comes out of an English voice. Pure for tests.
+    static func countdownWords(lang: String, hasVoice: Bool) -> (lang: String, words: [String]) {
+        let use = (lang == YourLanguageRules.english || hasVoice) ? lang : YourLanguageRules.english
+        return (use, ["three", "two", "one"].map { AppLang.text($0, in: use) })
+    }
 
     /// Count down out loud, then call `onFire` on the main actor. Cancelling
     /// before it finishes never fires.
@@ -483,14 +545,17 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
         // is not involved and there is nothing to pace against, so the count is
         // posted as announcements on a timer. VoiceOver decides the voice and
         // the rate; all we own here is the interval and the buzz.
+        let app = AppLang.code
         guard Self.speaksAloud else {
+            // VoiceOver has voices for every language: the words are always the app's.
+            let words = Self.countdownWords(lang: app, hasVoice: true).words
             countdownTask = Task { @MainActor [weak self] in
-                for (number, word) in Self.countdownWords {
+                for (number, word) in zip(Self.countdownNumbers, words) {
                     guard let self, !Task.isCancelled else { return }
                     countdownRemaining = number
                     countdownHaptic.impactOccurred()
                     countdownHaptic.prepare()
-                    announceInstead(word)
+                    announceInstead(word, lang: app)
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
                 guard let self, !Task.isCancelled else { return }
@@ -504,8 +569,17 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
         }
 
         if speechSynthesizer.isSpeaking { speechSynthesizer.stopSpeaking(at: .immediate) }
-        let voice = AVSpeechSynthesisVoice(identifier: voiceIdentifier)
-        countdownUtterances = Self.countdownWords.map { _, word in
+        // The picked voice when it speaks the app's language, else the best one for it.
+        let picked = AVSpeechSynthesisVoice(identifier: voiceIdentifier)
+        let appVoice = picked.flatMap { YourLanguageVoice.speaks($0, app) ? $0 : nil }
+            ?? YourLanguageVoice.best(for: app)
+        let count = Self.countdownWords(lang: app, hasVoice: appVoice != nil)
+        let voice = count.lang == app ? appVoice
+            : YourLanguageVoice.prepare("", lang: count.lang, selected: voiceIdentifier).voice
+        #if DEBUG
+        SpeakLog.note("countdown[\(count.lang)]", count.words.joined(separator: ", "))
+        #endif
+        countdownUtterances = count.words.map { word in
             let utterance = AVSpeechUtterance(string: word)
             if let voice { utterance.voice = voice }
             utterance.rate = 0.5
@@ -534,17 +608,27 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
         countdownUtterances.firstIndex { $0 === utterance }
     }
 
-    func speak(text rawText: String, voiceIdentifier: String, completion: @escaping () -> Void) {
-        // Numbers, addresses and codes said the way a person would (SpeakableText).
-        // Only the spoken copy changes; the screen and the clipboard keep the text
-        // exactly as it was read.
-        let text = SpeakableText.spoken(rawText)
+    /// Speak `rawText`. `language` is what it is written in; pass `AppLang.code` for the app's
+    /// own lines (already through L()). Left nil it is content: the translation's own language,
+    /// a screen's override (`nextSpeechLanguage`, What's this? answers), else English (the
+    /// camera's English text). The voice follows the language.
+    func speak(text rawText: String, voiceIdentifier: String, language explicit: String? = nil,
+               completion: @escaping () -> Void) {
+        let language = explicit ?? nextSpeechLanguage
+            ?? ((isTranslated && rawText == translatedText) ? translatedLanguage : YourLanguageRules.english)
+        nextSpeechLanguage = nil
+        // Numbers, addresses and codes said the way a person would (SpeakableText),
+        // in English words only for English text. Only the spoken copy changes; the
+        // screen and the clipboard keep the text exactly as it was read.
+        let text = SpeakableText.spoken(rawText, lang: language)
+        let rated = RatePrompt.takePendingResult()
         guard !text.isEmpty else { completion(); return }
         #if DEBUG
-        SpeakLog.note("speak", rawText)
+        SpeakLog.note("speak[\(language)]", rawText)
         #endif
         if !Self.speaksAloud {
-            announceInstead(text)
+            announceInstead(text, lang: language)
+            if rated { RatePrompt.resultSpoken(viaVoiceOver: true) }
             completion()
             return
         }
@@ -557,10 +641,12 @@ final class LiveOCRViewModel: NSObject, ObservableObject {
         if speechSynthesizer.isSpeaking { speechSynthesizer.stopSpeaking(at: .immediate) }
         speechCompletionHandler = completion
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            let utterance = AVSpeechUtterance(string: text)
-            if let voice = AVSpeechSynthesisVoice(identifier: voiceIdentifier) { utterance.voice = voice }
+            let prepared = YourLanguageVoice.prepare(text, lang: language, selected: voiceIdentifier)
+            let utterance = AVSpeechUtterance(string: prepared.text)
+            if let voice = prepared.voice { utterance.voice = voice }
             utterance.rate = 0.5
             utterance.volume = 0.9
+            self.ratedUtterance = rated ? utterance : nil
             self.speechSynthesizer.speak(utterance)
         }
     }
@@ -648,7 +734,7 @@ extension LiveOCRViewModel: AVSpeechSynthesizerDelegate {
     func speechSynthesizer(_: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
         DispatchQueue.main.async {
             guard let i = self.countdownIndex(of: utterance) else { return }
-            self.countdownRemaining = Self.countdownWords[i].0
+            self.countdownRemaining = Self.countdownNumbers[i]
             self.countdownHaptic.impactOccurred()
             self.countdownHaptic.prepare()
         }
@@ -669,6 +755,10 @@ extension LiveOCRViewModel: AVSpeechSynthesizerDelegate {
             #if DEBUG
             SpeakLog.note("finished", utterance.speechString)
             #endif
+            if let rated = self.ratedUtterance, rated === utterance {
+                self.ratedUtterance = nil
+                RatePrompt.resultSpoken(viaVoiceOver: false)
+            }
             self.speechCompletionHandler?()
             self.speechCompletionHandler = nil
         }

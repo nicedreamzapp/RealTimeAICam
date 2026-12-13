@@ -46,7 +46,9 @@ final class AimVoice: NSObject, AVSpeechSynthesizerDelegate {
         return !speaksAloud && UIAccessibility.isVoiceOverRunning
     }
 
-    var isBusy: Bool { synth.isSpeaking || announcementPending }
+    var isBusy: Bool { synth.isSpeaking || announcementPending || translatingLine }
+    /// A line is being put into Your language (2026-11-04); counts as busy.
+    private var translatingLine = false
 
     func warmRoute() {
         let audio = AVAudioSession.sharedInstance()
@@ -56,15 +58,56 @@ final class AimVoice: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func say(_ text: String, then done: (() -> Void)? = nil) {
-        let line = SpeakableText.spoken(AimPhrases.capitalized(text))
+        // The app's lines are already in the app's language (L()). A Spanish
+        // app says them from the bundled Spanish in a Spanish voice: no
+        // translator, nothing to download (2026-11-05).
+        // Your language (French...): every guidance line and the description are
+        // translated first (cached, so repeated lines are instant). English: no change.
+        if case let .asIs(lang) = AimLineRoute.pick(appLang: AppLang.code, yourLanguage: YourLanguage.activeCode) {
+            speakLine(text, language: lang, then: done)
+            return
+        }
+        token += 1
+        let mine = token
+        finished = done
+        translatingLine = true
+        if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
+        Task { @MainActor [weak self] in
+            let out = await YourLanguage.intoActive(AimPhrases.capitalized(text))
+            guard let self, token == mine else { return }
+            translatingLine = false
+            speakLine(out.text, language: out.lang, then: done)
+        }
+    }
+
+    /// Lines already in their language, said one after the other: in a Spanish
+    /// app the photo's description (content, in Your language) and then the
+    /// app's own "saved to your photos" in Spanish, each in its own voice.
+    func say(parts: [(text: String, lang: String)], then done: (() -> Void)? = nil) {
+        guard let first = parts.first else { done?(); return }
+        let rest = Array(parts.dropFirst())
+        speakLine(first.text, language: first.lang) { [weak self] in
+            guard let self else { return }
+            if rest.isEmpty { done?() } else { say(parts: rest, then: done) }
+        }
+    }
+
+    private func speakLine(_ text: String, language: String, then done: (() -> Void)?) {
+        translatingLine = false
+        let line = SpeakableText.spoken(AimPhrases.capitalized(text), lang: language)
         AimDevLog.note((usesVoiceOver ? "SAY(voiceover) " : "SAY ") + line)
+        #if DEBUG
+        if language != YourLanguageRules.english { SpeakLog.note("aim[\(language)]", line) }
+        #endif
         token += 1
         let mine = token
         finished = done
         if usesVoiceOver {
             if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
             announcementPending = true
-            UIAccessibility.post(notification: .announcement, argument: line)
+            // Tagged with its language so VoiceOver reads Spanish in Spanish.
+            UIAccessibility.post(notification: .announcement,
+                                 argument: SpeechManager.voiceOverLine(line, lang: language))
             // If VoiceOver drops the announcement it never reports back;
             // allow roughly the time it takes to say the line.
             let limit = max(2.5, Double(line.count) * 0.08)
@@ -75,10 +118,15 @@ final class AimVoice: NSObject, AVSpeechSynthesizerDelegate {
             return
         }
         announcementPending = false
-        let utterance = AVSpeechUtterance(string: line)
-        utterance.voice = AVSpeechSynthesisVoice(identifier: voiceIdentifier) ?? AVSpeechSynthesisVoice(language: "en-US")
+        let prepared = YourLanguageVoice.prepare(line, lang: language, selected: voiceIdentifier)
+        let utterance = AVSpeechUtterance(string: prepared.text)
+        utterance.voice = prepared.voice
+            ?? AVSpeechSynthesisVoice(language: language == YourLanguageRules.english ? "en-US" : language)
         utterance.rate = 0.52
         utterance.volume = 1.0
+        #if DEBUG
+        if AimFake.word != nil { utterance.volume = 0 } // silent phone test, the log has every line
+        #endif
         current = utterance
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
         synth.speak(utterance)
@@ -86,6 +134,7 @@ final class AimVoice: NSObject, AVSpeechSynthesizerDelegate {
 
     func stop() {
         finished = nil
+        translatingLine = false
         token += 1
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
         announcementPending = false
@@ -181,7 +230,8 @@ final class AimWordListener: ObservableObject {
     @Published private(set) var isRunning = false
     @Published private(set) var transcript = ""
 
-    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    /// Your language when the phone can listen to it offline, else English.
+    private var recognizer: SFSpeechRecognizer?
     private let engine = AVAudioEngine()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
@@ -197,6 +247,7 @@ final class AimWordListener: ObservableObject {
         starting = true
         defer { starting = false }
         guard await Self.authorize() else { done(.notAllowed); return }
+        recognizer = YourLanguageVoice.recognizer()
         guard let recognizer, recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
             done(.unavailable); return
         }
@@ -312,6 +363,42 @@ final class AimWordListener: ObservableObject {
     }
 }
 
+#if DEBUG
+/// Test builds only: `-aimFakeFind <word>` opens Help Me Aim, asks for the
+/// word, and feeds Documents/photo-test/flow/*.jpg in order as the camera,
+/// one photo per look (the last one repeats). Lets a phone walk the whole
+/// describing-model flow without anyone aiming it (2026-11-03).
+@MainActor
+enum AimFake {
+    static let word: String? = {
+        let a = ProcessInfo.processInfo.arguments
+        guard let i = a.firstIndex(of: "-aimFakeFind"), i + 1 < a.count else { return nil }
+        return a[i + 1]
+    }()
+
+    private static let frames: [Data] = {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return [] }
+        let dir = docs.appendingPathComponent("photo-test/flow", isDirectory: true)
+        let files = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension.lowercased() == "jpg" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        return files.compactMap { try? Data(contentsOf: $0) }
+    }()
+
+    private static var shown = 0
+
+    static func nextFrame() -> Data? {
+        guard !frames.isEmpty else { return nil }
+        defer { shown += 1 }
+        return frames[min(shown, frames.count - 1)]
+    }
+
+    static var lastFrame: Data? {
+        frames.isEmpty ? nil : frames[min(max(shown - 1, 0), frames.count - 1)]
+    }
+}
+#endif
+
 // MARK: Controller
 
 @MainActor
@@ -340,6 +427,7 @@ final class HelpMeAimController: ObservableObject {
     /// Other things YOLOE saw in the last few frames.
     private var recentOthers: [[AimElsewhere.Seen]] = []
     private var countdownTask: Task<Void, Never>?
+    private var lookTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
     private var classNames: [String]?
     private var classIndex: [String: [Int32]] = [:]
@@ -355,6 +443,17 @@ final class HelpMeAimController: ObservableObject {
         analyzer.onObservation = { [weak self] obs in
             MainActor.assumeIsolated { self?.handle(obs) }
         }
+        #if DEBUG
+        // Test builds only: open on Picture Taken with a long description, so
+        // the simulator can check it scrolls without a camera.
+        if ProcessInfo.processInfo.arguments.contains("-aimPreviewTaken") {
+            lastPhoto = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 900)).image { ctx in
+                UIColor.darkGray.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 1200, height: 900))
+            }
+            statusText = Array(repeating: "A soft white stuffed bunny with long floppy ears sits on a wooden table next to a blue mug, a pair of glasses and a stack of mail.", count: 5).joined(separator: " ") + " END OF DESCRIPTION. Saved to your photos with its description."
+            phase = .taken
+        }
+        #endif
     }
 
     func setVoice(_ identifier: String) {
@@ -369,7 +468,7 @@ final class HelpMeAimController: ObservableObject {
     func chooseSomethingElse() {
         isTyping = false
         phase = .asking
-        statusText = "What are you looking for?"
+        statusText = L("What are you looking for?")
         voice.warmRoute()
         // Ask, wait for the sentence to finish completely, then beep and
         // listen on our own. Nothing to press or hold (Matt, 2026-09-16).
@@ -432,9 +531,9 @@ final class HelpMeAimController: ObservableObject {
                     voice.say(line)
                 }
             case .notAllowed:
-                voice.say("I can't use the microphone. Allow it in Settings, or type the word.")
+                voice.say(L("I can't use the microphone. Allow it in Settings, or type the word."))
             case .unavailable:
-                voice.say("Offline listening isn't available on this phone. Type the word instead.")
+                voice.say(L("Offline listening isn't available on this phone. Type the word instead."))
             }
         }
         Task { await listener.start(handle) }
@@ -444,14 +543,49 @@ final class HelpMeAimController: ObservableObject {
         // Typed while the mic was open: close it now, or it hears the app's
         // own "Looking for…" line (seen in the 2026-09-16 live runs).
         if listener.isRunning { listener.stop(deliver: false) }
+        AimNames.forgetAll()
+        // Said or typed in Your language ("taza"): into English first, the word
+        // matching below stays English (2026-11-04).
+        if YourLanguage.activeCode != YourLanguageRules.english {
+            // The person's own words: what the recent buttons keep, and in a
+            // Spanish app the name said inside the lines ("mis llaves").
+            let own = YourLanguage.activeCode == AppLang.spanish ? AimNames.spanishPhrase(text)
+                : text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+            Task { @MainActor [weak self] in
+                let english = await AimLanguage.wordForMatching(text)
+                AimDevLog.note("YOUR LANGUAGE \(text) -> \(english)")
+                #if DEBUG
+                SpeakLog.note("aimWord[\(YourLanguage.activeCode)>en]", "\(text) -> \(english)")
+                #endif
+                self?.submitEnglish(english, own: own.isEmpty ? nil : own)
+            }
+            return
+        }
+        submitEnglish(text, own: nil)
+    }
+
+    /// `own`: the words as the person said them in Your language, when it isn't English.
+    private func submitEnglish(_ text: String, own: String?) {
         let names = vocabulary()
+        let said = AimVocabulary.normalize(text)
+        if let own, AppLang.isSpanish, YourLanguage.activeCode == AppLang.spanish, !said.isEmpty {
+            AimNames.setSpanish(said, own)
+        }
         guard let match = AimVocabulary.match(text, index: classIndex), !names.isEmpty else {
-            let said = AimVocabulary.normalize(text)
+            // No name for it in the finder: the describing model looks instead.
+            if !said.isEmpty, OnDeviceVisionNarrator.isBundled {
+                askedWord = own ?? said
+                begin(.described(said))
+                return
+            }
             statusText = AimPhrases.capitalized(AimPhrases.cantLookFor(said))
             voice.say(AimPhrases.cantLookFor(said))
             return
         }
-        askedWord = AimVocabulary.normalize(text)
+        if let own, AppLang.isSpanish, YourLanguage.activeCode == AppLang.spanish {
+            AimNames.setSpanish(match.spokenName, own)
+        }
+        askedWord = own ?? said
         begin(.object(match))
     }
 
@@ -498,10 +632,19 @@ final class HelpMeAimController: ObservableObject {
         coach = AimCoach(subject: newSubject)
         coach?.reset(now: Date())
         recentOthers = []
-        statusText = "Looking for \(newSubject.spokenName)"
+        switch newSubject {
+        case let .object(m): AimNames.learn([m.spokenName])
+        case let .described(w): AimNames.learn([w])
+        default: break
+        }
+        statusText = L("Looking for %@", newSubject.lineName)
         if newSubject != .face { cameraPosition = .back }
         voice.warmRoute()
-        sayAfterVoiceOver(AimPhrases.intro(for: newSubject))
+        if case let .described(word) = newSubject {
+            sayAfterVoiceOver(AimAsk.intro(for: word))
+        } else {
+            sayAfterVoiceOver(AimPhrases.intro(for: newSubject))
+        }
         tick.prepare(); beat.prepare(); notify.prepare()
 
         switch newSubject {
@@ -522,12 +665,94 @@ final class HelpMeAimController: ObservableObject {
             loadFinder { [weak self] finder in
                 guard let self else { return }
                 guard let finder else {
-                    voice.say("The object finder didn't load. Try Face or Picture or Page.")
+                    voice.say(L("The object finder didn't load. Try Face or Picture or Page."))
                     return
                 }
                 analyzer.configure(kind: .object, classIDs: Set(match.classIDs), finder: finder)
                 coach?.reset(now: Date())
                 if !paused { analyzer.setPaused(false) }
+            }
+        case let .described(word):
+            analyzer.setPaused(true)
+            startLooking(for: word, firstWait: 4)
+        }
+    }
+
+    /// The describing model looks at one frame every few seconds and steers
+    /// toward the thing; a "yes, in the middle" takes the picture.
+    private func startLooking(for word: String, firstWait: Double) {
+        lookTask?.cancel()
+        lookTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(firstWait * 1_000_000_000))
+            var misses = 0
+            var steers = 0
+            var sure: Bool?
+            while !Task.isCancelled, misses < AimAsk.maxMisses {
+                guard let self else { return }
+                guard phase == .aiming, !paused else { return }
+                guard let shot = await grabFrame() else { misses += 1; continue }
+                let answer = await OnDeviceVisionNarrator.shared.ask(AimAsk.question(for: word), about: shot)
+                guard !Task.isCancelled, phase == .aiming, !paused else { return }
+                let reading = AimAsk.read(answer)
+                AimDevLog.note("[ask] \(word) -> \(answer ?? "nil")")
+                if reading.found {
+                    misses = 0
+                    if sure == nil {
+                        let listing = await OnDeviceVisionNarrator.shared.ask(AimAsk.confirmQuestion, about: shot)
+                        guard !Task.isCancelled, phase == .aiming, !paused else { return }
+                        sure = AimAsk.confirms(word, in: listing)
+                        AimDevLog.note("[ask] confirm \(word) sure=\(sure!) -> \(listing ?? "nil")")
+                    }
+                    if reading.place == .middle || reading.place == nil || steers >= AimAsk.maxSteers {
+                        notify.notificationOccurred(.success)
+                        let line = sure == true ? AimAsk.found : AimAsk.foundUnsure
+                        statusText = line
+                        await speakAndWait(line)
+                        guard !Task.isCancelled, phase == .aiming, !paused else { return }
+                        capture()
+                        return
+                    }
+                    steers += 1
+                    tick.impactOccurred()
+                    let line = AimAsk.steer(reading.place!)
+                    statusText = line
+                    await speakAndWait(line)
+                } else {
+                    misses += 1
+                    if let line = AimAsk.notYet(word, misses: misses) {
+                        statusText = AimPhrases.capitalized(line)
+                        await speakAndWait(line)
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            }
+            guard let self, !Task.isCancelled, phase == .aiming else { return }
+            let line = AimAsk.gaveUp(word)
+            statusText = line
+            notify.notificationOccurred(.warning)
+            voice.say(line)
+        }
+    }
+
+    /// Says the line and waits (up to ~8 s) until it has been spoken, so the
+    /// next frame isn't taken while the person is still listening.
+    private func speakAndWait(_ line: String) async {
+        voice.say(line)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        for _ in 0 ..< 80 where voice.isBusy {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    /// One still from the live camera, upright, for the describing model.
+    private func grabFrame() async -> UIImage? {
+        #if DEBUG
+        if AimFake.word != nil { return AimFake.nextFrame().flatMap { UIImage(data: $0) } }
+        #endif
+        guard let camera else { return nil }
+        return await withCheckedContinuation { (cont: CheckedContinuation<UIImage?, Never>) in
+            camera.captureBurst(count: 1, interval: 0) { frames in
+                cont.resume(returning: frames.first.flatMap { UIImage(data: $0) })
             }
         }
     }
@@ -566,6 +791,7 @@ final class HelpMeAimController: ObservableObject {
             recentOthers.append(others)
             if recentOthers.count > AimElsewhere.window { recentOthers.removeFirst() }
             let things = AimElsewhere.pick(recentOthers, excluding: AimElsewhere.targetNames(for: subject))
+            AimNames.learn(things)
             elsewhere = AimElsewhere.sentence(subject: subject, things: things)
         }
         let actions = coach.observe(box: observation.box, faceCount: observation.count,
@@ -621,12 +847,15 @@ final class HelpMeAimController: ObservableObject {
         countdownWord = nil
         analyzer.setPaused(true)
         phase = .capturing
-        statusText = "Taking the picture"
-        let snapshot = analyzer.snapshot()
+        statusText = L("Taking the picture")
+        // Nothing for the object finder to score when the describing model
+        // found it: keep the sharpest frame of the burst.
+        let snapshot: (kind: AimFrameAnalyzer.Kind, ids: Set<Int32>, finder: AimObjectFinder?)?
+        if case .described = subject { snapshot = nil } else { snapshot = analyzer.snapshot() }
         let framing = subject.framing
         let subjectName = subject.spokenName
         let isPage = subject == .page
-        camera.captureBurst(count: Self.burstCount, interval: Self.burstInterval) { [weak self] frames in
+        burst(camera) { [weak self] frames in
             guard let self, phase == .capturing else { return }
             guard !frames.isEmpty else {
                 voice.say(AimPhrases.captureFailed)
@@ -638,7 +867,7 @@ final class HelpMeAimController: ObservableObject {
             }
             setTorch(false)
             notify.notificationOccurred(.success)
-            statusText = "Picking the best one"
+            statusText = L("Picking the best one")
             Task { [weak self] in
                 let result = await Task.detached(priority: .userInitiated) {
                     AimShotProcessor.process(frames, snapshot: snapshot, framing: framing, subjectName: subjectName)
@@ -646,7 +875,7 @@ final class HelpMeAimController: ObservableObject {
                 guard let self, phase == .capturing else { return }
                 lastPhoto = result.image
                 phase = .taken
-                statusText = "Picture taken"
+                statusText = L("Picture taken")
                 #if HELP_ME_AIM_SHOT_LOG
                 if let keep = result.keep { TestShotLog.write(keep) }
                 #endif
@@ -662,7 +891,7 @@ final class HelpMeAimController: ObservableObject {
                 // or nothing to say: the plain photo, as before.
                 var description: String?
                 if OnDeviceVisionNarrator.isBundled, let shot = result.image {
-                    statusText = "Picture taken. Describing it"
+                    statusText = AimPhrases.describing
                     voice.say(AimPhrases.describing)
                     description = await AimCaption.describe(shot, isPage: isPage)
                 }
@@ -671,23 +900,50 @@ final class HelpMeAimController: ObservableObject {
                 Self.save(toSave) { [weak self] saved in
                     // Taking another or leaving must not be talked over.
                     guard let self, phase == .taken else { return }
-                    if saved, case .object = subject, let word = askedWord {
+                    if saved, subject.remembersWord, let word = askedWord {
                         AimRecentTargets.remember(word)
                         recentTargets = AimRecentTargets.all()
                     }
-                    let line: String
-                    if let description {
-                        line = description + " " + AimPhrases.capitalized(
-                            saved ? AimPhrases.savedWithDescription : AimPhrases.notSavedWithDescription) + "."
-                    } else {
-                        line = AimPhrases.capitalized(
-                            AimPhrases.pictureTaken + (saved ? AimPhrases.savedSuffix : AimPhrases.notSavedSuffix))
+                    // A description heard to the end is a success (rating prompt).
+                    let described = description != nil
+                    let spoken = { if described { RatePrompt.resultSpoken(viaVoiceOver: false) } }
+                    guard let description else {
+                        let line = AimPhrases.capitalized(AimPhrases.taken(saved: saved))
+                        statusText = line
+                        voice.say(line, then: spoken)
+                        return
                     }
-                    statusText = line
-                    voice.say(line)
+                    let after = AimPhrases.capitalized(
+                        saved ? AimPhrases.savedWithDescription : AimPhrases.notSavedWithDescription) + "."
+                    guard AppLang.isSpanish else {
+                        let line = description + " " + after
+                        statusText = line
+                        voice.say(line, then: spoken)
+                        return
+                    }
+                    // Spanish app: the description is content (Your language's
+                    // translator, as on every other screen), the line after it
+                    // is the app's own Spanish; each said in its own voice.
+                    Task { @MainActor [weak self] in
+                        let out = await YourLanguage.intoActive(description)
+                        guard let self, phase == .taken else { return }
+                        statusText = out.text + " " + after
+                        voice.say(parts: [(out.text, out.lang), (after, AppLang.spanish)], then: spoken)
+                    }
                 }
             }
         }
+    }
+
+    private func burst(_ camera: AimCameraView, completion: @escaping ([Data]) -> Void) {
+        #if DEBUG
+        if AimFake.word != nil {
+            let frames = AimFake.lastFrame.map { [$0] } ?? []
+            DispatchQueue.main.async { completion(frames) }
+            return
+        }
+        #endif
+        camera.captureBurst(count: Self.burstCount, interval: Self.burstInterval, completion: completion)
     }
 
     static let burstCount = 5
@@ -700,6 +956,10 @@ final class HelpMeAimController: ObservableObject {
     }
 
     private static func save(_ data: Data, done: @escaping @MainActor (Bool) -> Void) {
+        #if DEBUG
+        // The fake-camera test never puts its stock photos in the library.
+        if AimFake.word != nil { Task { @MainActor in done(true) }; return }
+        #endif
         AimCaption.saveToPhotos(data, done: done)
     }
 
@@ -709,12 +969,12 @@ final class HelpMeAimController: ObservableObject {
         cameraPosition = cameraPosition == .back ? .front : .back
         setTorch(false)
         coach?.reset(now: Date())
-        voice.say(cameraPosition == .front ? "front camera" : "back camera")
+        voice.say(cameraPosition == .front ? L("front camera") : L("back camera"))
     }
 
     func toggleTorch() {
         setTorch(!torchOn)
-        voice.say(torchOn ? "flashlight on" : "flashlight off")
+        voice.say(torchOn ? L("Flashlight, on") : L("Flashlight, off"))
     }
 
     private func setTorch(_ on: Bool) {
@@ -726,6 +986,7 @@ final class HelpMeAimController: ObservableObject {
     // MARK: Lifecycle
 
     private func stopAiming() {
+        lookTask?.cancel(); lookTask = nil
         countdownTask?.cancel(); countdownTask = nil
         countdownWord = nil
         analyzer.setPaused(true)
@@ -753,9 +1014,10 @@ final class HelpMeAimController: ObservableObject {
         camera?.start(position: cameraPosition)
         coach?.reset(now: Date())
         voice.warmRoute()
-        sayAfterVoiceOver("Still looking for \(subject.spokenName)")
+        sayAfterVoiceOver(L("Still looking for %@", subject.lineName))
         switch subject {
         case .object: if finder != nil { analyzer.setPaused(false) }
+        case let .described(word): startLooking(for: word, firstWait: 2)
         default: analyzer.setPaused(false)
         }
     }
@@ -811,22 +1073,49 @@ struct HelpMeAimView: View {
     @StateObject private var controller = HelpMeAimController()
     @Environment(\.scenePhase) private var scenePhase
     @AccessibilityFocusState private var cameraFocused: Bool
+    /// Changes when the screen turns (portrait <-> landscape on iPhone).
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var typed = ""
     @FocusState private var typing: Bool
+    @ObservedObject private var appLang = AppLangObserver.shared
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             switch controller.phase {
             case .choosing: choices
-            case .asking: asking
-            case .aiming, .capturing: aiming
-            case .taken: taken
+            // One action from home on every step: VoiceOver's actions rotor has "Go to home screen".
+            case .asking: withHomeAction(asking)
+            case .aiming, .capturing: withHomeAction(aiming)
+            case .taken: withHomeAction(taken)
             }
         }
         .preferredColorScheme(.dark)
-        .onAppear { controller.setVoice(voiceIdentifier) }
-        .onDisappear { controller.shutdown() }
+        // VoiceOver's escape (two-finger Z) does what the on-screen Back does: one step back
+        // to the choices, and from the choices home.
+        .accessibilityAction(.escape) {
+            if controller.phase == .choosing { goHome() } else { controller.backToChoices() }
+        }
+        .onAppear {
+            controller.setVoice(voiceIdentifier)
+            #if DEBUG
+            if let word = AimFake.word {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { controller.submit(word) }
+            }
+            #endif
+        }
+        .onDisappear {
+            AppOrientation.allowLandscape(false)
+            controller.shutdown()
+        }
+        // The camera and the picture turn with the phone; the choices and
+        // the typing screen stay portrait (LaBoheme, 2026-11-08).
+        .onChange(of: controller.phase, initial: true) { _, phase in
+            switch phase {
+            case .aiming, .capturing, .taken: AppOrientation.allowLandscape(true)
+            case .choosing, .asking: AppOrientation.allowLandscape(false)
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { controller.resume() } else { controller.pause() }
         }
@@ -834,28 +1123,34 @@ struct HelpMeAimView: View {
 
     // MARK: Choices
 
+    private func goHome() {
+        controller.shutdown()
+        onBack()
+    }
+
+    private func withHomeAction(_ screen: some View) -> some View {
+        screen.accessibilityAction(named: Text(L("Go to home screen"))) { goHome() }
+    }
+
     private var choices: some View {
         VStack(spacing: 18) {
-            topBar(title: "Help Me Aim", back: {
-                controller.shutdown()
-                onBack()
-            }, backLabel: "Back to home")
-            Text("What do you want a picture of?")
+            topBar(title: L("Help Me Aim"), back: goHome, backLabel: L("Back to home"))
+            Text(L("What do you want a picture of?"))
                 .font(.title2.weight(.semibold))
                 .foregroundColor(.white)
                 .multilineTextAlignment(.center)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
-            AimBigButton(emoji: "🙂", title: "Face", color: .pink,
-                         hint: "Finds faces and talks you into the shot, then takes the picture") {
+            AimBigButton(emoji: "🙂", title: L("Face"), color: .pink,
+                         hint: L("Finds faces and talks you into the shot, then takes the picture")) {
                 controller.chooseFace()
             }
-            AimBigButton(emoji: "🖼️", title: "Picture or Page", color: .blue,
-                         hint: "Finds a page, a sign or a picture on the wall and gets all of it in the shot") {
+            AimBigButton(emoji: "🖼️", title: L("Picture or Page"), color: .blue,
+                         hint: L("Finds a page, a sign or a picture on the wall and gets all of it in the shot")) {
                 controller.choosePage()
             }
-            AimBigButton(emoji: "🔎", title: "Something Else", color: .orange,
-                         hint: "Say what you're looking for, like keys or a cup") {
+            AimBigButton(emoji: "🔎", title: L("Something Else"), color: .orange,
+                         hint: L("Say what you're looking for, like keys or a cup")) {
                 controller.chooseSomethingElse()
             }
             Spacer()
@@ -867,8 +1162,8 @@ struct HelpMeAimView: View {
 
     private var asking: some View {
         VStack(spacing: 18) {
-            topBar(title: "Something Else", back: { controller.backToChoices() }, backLabel: "Back to choices")
-            Text("What are you looking for?")
+            topBar(title: L("Something Else"), back: { controller.backToChoices() }, backLabel: L("Back to choices"))
+            Text(L("What are you looking for?"))
                 .font(.title2.weight(.semibold))
                 .foregroundColor(.white)
                 .accessibilityAddTraits(.isHeader)
@@ -876,7 +1171,7 @@ struct HelpMeAimView: View {
             if !controller.recentTargets.isEmpty {
                 recentTargetButtons
             }
-            if !controller.statusText.isEmpty, controller.statusText != "What are you looking for?" {
+            if !controller.statusText.isEmpty, controller.statusText != L("What are you looking for?") {
                 Text(controller.statusText)
                     .font(.headline)
                     .foregroundColor(.yellow)
@@ -884,7 +1179,7 @@ struct HelpMeAimView: View {
                     .accessibilityHidden(true)
             }
             HStack {
-                TextField("Or type it", text: $typed)
+                TextField(L("Or type it"), text: $typed)
                     .textFieldStyle(.roundedBorder)
                     .submitLabel(.search)
                     .autocorrectionDisabled()
@@ -892,8 +1187,8 @@ struct HelpMeAimView: View {
                     .focused($typing)
                     .onChange(of: typing) { _, now in if now { controller.typingStarted() } }
                     .onSubmit { controller.submit(typed) }
-                    .accessibilityLabel("Or type what you're looking for")
-                Button("Find") { controller.submit(typed) }
+                    .accessibilityLabel(L("Or type what you're looking for"))
+                Button(L("Find")) { controller.submit(typed) }
                     .buttonStyle(.borderedProminent)
                     .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
             }
@@ -918,13 +1213,13 @@ struct HelpMeAimView: View {
                             .background(Capsule().fill(Color.black.opacity(0.6)))
                             .overlay(Capsule().stroke(Color.white.opacity(0.7), lineWidth: 1.5))
                     }
-                    .accessibilityLabel("Look for \(word)")
+                    .accessibilityLabel(L("Look for %@", word))
                 }
             }
-            Button("Clear list") { controller.clearRecentTargets() }
+            Button(L("Clear list")) { controller.clearRecentTargets() }
                 .font(.subheadline)
                 .foregroundColor(.white.opacity(0.8))
-                .accessibilityLabel("Clear recent items")
+                .accessibilityLabel(L("Clear recent items"))
         }
     }
 
@@ -940,27 +1235,27 @@ struct HelpMeAimView: View {
                     controller.shootNow()
                 }
                 .accessibilityElement()
-                .accessibilityLabel("Camera, looking for \(controller.subject?.spokenName ?? "your subject")")
-                .accessibilityHint("Double tap to take the picture now")
+                .accessibilityLabel(L("Camera, looking for %@", controller.subject?.lineName ?? L("your subject")))
+                .accessibilityHint(L("Double tap to take the picture now"))
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { controller.shootNow() }
                 .accessibilityFocused($cameraFocused)
 
             VStack {
                 HStack(spacing: 12) {
-                    smallButton("Back", system: "chevron.left", label: "Back to choices") {
+                    smallButton(L("Back"), system: "chevron.left", label: L("Back to choices")) {
                         controller.backToChoices()
                     }
                     Spacer()
                     if controller.subject == .face {
                         smallButton(nil, system: "arrow.triangle.2.circlepath.camera",
-                                    label: controller.cameraPosition == .back ? "Switch to front camera" : "Switch to back camera") {
+                                    label: controller.cameraPosition == .back ? L("Switch to front camera") : L("Switch to back camera")) {
                             controller.toggleCamera()
                         }
                     }
                     if controller.cameraPosition == .back {
                         smallButton(nil, system: controller.torchOn ? "flashlight.on.fill" : "flashlight.off.fill",
-                                    label: controller.torchOn ? "Flashlight, on" : "Flashlight, off") {
+                                    label: controller.torchOn ? L("Flashlight, on") : L("Flashlight, off")) {
                             controller.toggleTorch()
                         }
                     }
@@ -986,7 +1281,7 @@ struct HelpMeAimView: View {
                         .font(.title3.weight(.semibold))
                         .foregroundColor(.white)
                         .multilineTextAlignment(.center)
-                    Text("Double tap anywhere to take it now")
+                    Text(L("Double tap anywhere to take it now"))
                         .font(.footnote)
                         .foregroundColor(.white.opacity(0.8))
                 }
@@ -1006,41 +1301,52 @@ struct HelpMeAimView: View {
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { cameraFocused = true }
         }
+        // The screen turning mid-aim must leave VoiceOver on the camera, so a
+        // double tap still takes the picture and never lands on Back (review
+        // 2026-11-08).
+        .onChange(of: verticalSizeClass) { _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { cameraFocused = true }
+        }
     }
 
     // MARK: Taken
 
     private var taken: some View {
+        // Scrolls: a long description was cut to "..." on a phone screen
+        // with the photo above it (Matt, 2026-11-03).
+        ScrollView {
         VStack(spacing: 18) {
-            topBar(title: "Picture Taken", back: { controller.backToChoices() }, backLabel: "Back to choices")
+            topBar(title: L("Picture taken"), back: { controller.backToChoices() }, backLabel: L("Back to choices"))
             if let photo = controller.lastPhoto {
                 Image(uiImage: photo)
                     .resizable()
                     .scaledToFit()
                     .cornerRadius(12)
                     .frame(maxHeight: 360)
-                    .accessibilityLabel("The picture you just took")
+                    .accessibilityLabel(L("The picture you just took"))
             }
             Text(controller.statusText)
                 .foregroundColor(.white)
                 .multilineTextAlignment(.center)
-            AimBigButton(emoji: "📸", title: "Take Another", color: .green,
-                         hint: "Aim at \(controller.subject?.spokenName ?? "the same thing") again") {
+                .fixedSize(horizontal: false, vertical: true)
+            AimBigButton(emoji: "📸", title: L("Take Another"), color: .green,
+                         hint: L("Aim at %@ again", controller.subject?.lineName ?? L("the same thing"))) {
                 controller.takeAnother()
             }
-            AimBigButton(emoji: "↩️", title: "Back", color: .gray, hint: "Back to the three choices") {
+            AimBigButton(emoji: "↩️", title: L("Back"), color: .gray, hint: L("Back to the three choices")) {
                 controller.backToChoices()
             }
-            Spacer()
         }
         .padding(.horizontal, 16)
+        .padding(.bottom, 24)
+        }
     }
 
     // MARK: Pieces
 
     private func topBar(title: String, back: @escaping () -> Void, backLabel: String) -> some View {
         HStack {
-            smallButton("Back", system: "chevron.left", label: backLabel, action: back)
+            smallButton(L("Back"), system: "chevron.left", label: backLabel, action: back)
             Spacer()
             Text(title)
                 .font(.headline)
@@ -1066,9 +1372,8 @@ struct HelpMeAimView: View {
             .background(Capsule().fill(Color.black.opacity(0.6)))
             .overlay(Capsule().stroke(Color.white.opacity(0.7), lineWidth: 1.5))
         }
-        .accessibilityElement(children: .ignore)
+        // The Button itself is the one VoiceOver stop (no wrapper element, fix round 12/8).
         .accessibilityLabel(label)
-        .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -1085,8 +1390,13 @@ struct AimBigButton: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Text(emoji).font(.system(size: 34))
+                // Spanish runs longer ("Escuchando… toca para detener"): wraps, centered.
                 OutlinedText(text: title, fontSize: 24)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity, minHeight: 88)
             .background(
                 ZStack {
@@ -1098,10 +1408,9 @@ struct AimBigButton: View {
                 }
             )
         }
-        .accessibilityElement(children: .ignore)
+        // The Button itself is the one VoiceOver stop (no wrapper element, fix round 12/8).
         .accessibilityLabel(label ?? title)
         .accessibilityHint(hint)
-        .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -1112,14 +1421,14 @@ private struct AimListenButton: View {
     var body: some View {
         VStack(spacing: 10) {
             AimBigButton(emoji: listener.isRunning ? "👂" : "🎙️",
-                         title: listener.isRunning ? "Listening… tap to stop" : AimPhrases.speakTitle,
+                         title: listener.isRunning ? L("Listening… tap to stop") : AimPhrases.speakTitle,
                          color: listener.isRunning ? .red : .purple,
-                         hint: listener.isRunning ? "Stops listening now" : AimPhrases.speakHint,
-                         label: listener.isRunning ? "Listening, tap to stop" : AimPhrases.speakLabel,
+                         hint: listener.isRunning ? L("Stops listening now") : AimPhrases.speakHint,
+                         label: listener.isRunning ? L("Listening… tap to stop") : AimPhrases.speakLabel,
                          action: action)
             if !listener.transcript.isEmpty {
                 // Shown for sighted helpers; the spoken reply covers VoiceOver.
-                Text("Heard: \(listener.transcript)")
+                Text(L("Heard: %@", listener.transcript))
                     .foregroundColor(.white)
                     .accessibilityHidden(true)
             }
@@ -1343,3 +1652,16 @@ enum TestShotLog {
     }
 }
 #endif
+
+
+/// Help Me Aim in Your language: the thing to find is put into English before the
+/// existing (English) word matching. Pure around `translate`, unit tested.
+enum AimLanguage {
+    static func wordForMatching(_ text: String, lang: String = YourLanguage.activeCode,
+                                translate: AnswerLanguage.Translate = YourLanguage.translate) async -> String {
+        let english = await AnswerLanguage.questionForModel(text, lang: lang, translate: translate)
+        // Translators answer a bare noun with an article ("a cup", "the mug").
+        return english.replacingOccurrences(of: #"^(?i)(a|an|the)\s+"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+    }
+}

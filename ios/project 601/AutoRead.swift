@@ -4,7 +4,7 @@ import Foundation
 /// phones"). One small button next to Speak cycles through the three. Android
 /// has the same three, with the same words.
 enum ReadMode: String, CaseIterable {
-    /// Today's behavior: nothing is said until Speak is tapped.
+    /// Nothing is said until Speak is tapped.
     case tap
     /// New, steady text is spoken by itself, once.
     case auto
@@ -13,12 +13,13 @@ enum ReadMode: String, CaseIterable {
 
     static let storageKey = "ocrReadMode"
 
-    /// What the button is called, said out loud and given to VoiceOver as its value.
+    /// What the button is called, said out loud and given to VoiceOver as its value,
+    /// in the app's language.
     var title: String {
         switch self {
-        case .tap: "Tap to read"
-        case .auto: "Auto read"
-        case .mute: "Mute"
+        case .tap: L("Tap to read")
+        case .auto: L("Auto read")
+        case .mute: L("Mute")
         }
     }
 
@@ -38,8 +39,17 @@ enum ReadMode: String, CaseIterable {
         }
     }
 
+    /// A new install starts in Auto read (2026-11-04, Play review: a first-time user heard
+    /// nothing until they found Speak). Anyone who already picked a mode keeps it: only
+    /// "nothing saved" (or a value this version doesn't know) means Auto read.
+    static let defaultMode: ReadMode = .auto
+
+    static func from(stored: String?) -> ReadMode {
+        stored.flatMap(ReadMode.init(rawValue:)) ?? defaultMode
+    }
+
     static var saved: ReadMode {
-        ReadMode(rawValue: UserDefaults.standard.string(forKey: storageKey) ?? "") ?? .tap
+        from(stored: UserDefaults.standard.string(forKey: storageKey))
     }
 }
 

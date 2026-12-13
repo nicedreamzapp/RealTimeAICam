@@ -8,7 +8,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
@@ -35,6 +38,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 1.24 model picker: finish any cut-off model download, and fetch the
+        // level this phone wants if it is on Wi-Fi.
+        com.mattmacosko.realtimeaicam.narrator.ModelDownloader.resumeInterrupted(this)
+        com.mattmacosko.realtimeaicam.narrator.ModelDownloader.fetchWanted(this, automatic = true)
+        // Rating card: never during the first launch (RatePrompt).
+        if (savedInstanceState == null) RatePrompt.noteLaunch(this) else RatePrompt.attach(this)
+        // Your language: which translation packs are already on the phone (asks, never downloads).
+        com.mattmacosko.realtimeaicam.translation.YourLanguage.choice.value =
+            com.mattmacosko.realtimeaicam.translation.YourLanguage.code(this)
+        com.mattmacosko.realtimeaicam.translation.YourLanguage.refresh()
+        // Test builds only: `-e userLanguage es` sets Your language.
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            intent.getStringExtra("userLanguage")?.let { com.mattmacosko.realtimeaicam.translation.YourLanguage.set(this, it) }
+            // `-e readFrom fr` sets the Read pill's page language (translate mode).
+            intent.getStringExtra("readFrom")?.let {
+                getSharedPreferences("rtcam", MODE_PRIVATE).edit().putString("translateFrom", it).apply()
+            }
+        }
         enableEdgeToEdge()
 
         // iOS parity: status bar hidden, content edge-to-edge (UI_SPEC §0)
@@ -71,6 +92,12 @@ class MainActivity : ComponentActivity() {
         openFromShortcut(intent)
 
         setContent {
+            // The app's language (AppLang): Spanish or English, and it follows Your language live.
+            val choice by com.mattmacosko.realtimeaicam.translation.YourLanguage.choice.collectAsState()
+            val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+            val lang = remember(choice) { AppLang.code() }
+            val localized = remember(lang, configuration) { AppLang.localized(this@MainActivity) }
+            CompositionLocalProvider(androidx.compose.ui.platform.LocalContext provides localized) {
             MainScreen(
                 mode = appMode,
                 onModeChange = { appMode = it },
@@ -79,6 +106,7 @@ class MainActivity : ComponentActivity() {
                 pipeline = pipeline,
                 versionLabel = versionLabel(),
             )
+            }
         }
     }
 

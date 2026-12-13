@@ -1,5 +1,6 @@
 package com.mattmacosko.realtimeaicam.aim
 
+import com.mattmacosko.realtimeaicam.ui.liveSafePadding
 import com.mattmacosko.realtimeaicam.ui.withoutEmoji
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import android.content.Context
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -50,6 +52,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.stringResource
+import com.mattmacosko.realtimeaicam.AppLang
+import com.mattmacosko.realtimeaicam.R
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -66,6 +71,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 
 /**
  * Help Me Aim, Android.
@@ -95,11 +101,35 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
     val owner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
-    val speaker = remember { SpeechAnnouncer(context).also { it.setEnabled(true) } }
+    // Your language (2026-11-04): guidance and the description are said in it once its pack is on
+    // the phone; the finder's word matching stays English inside.
+    val speaker = remember {
+        SpeechAnnouncer(context).also {
+            it.setEnabled(true)
+            it.localizeTo = com.mattmacosko.realtimeaicam.translation.YourLanguage.code(context)
+        }
+    }
+    // Spanish app (2026-11-05): object names inside the app's Spanish lines go through Your
+    // language's translator once (never on the main thread, never a download). See AimNames.
+    remember {
+        AimNames.translate = { text, lang ->
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                null
+            } else {
+                com.mattmacosko.realtimeaicam.translation.YourLanguage.translateBlocking(text, "en", lang)
+            }
+        }
+    }
     val pipeline = remember { AimPipeline(context, speaker) }
     val listener = remember { AimListener(context) }
     val previewView = remember {
-        PreviewView(context).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
+        PreviewView(context).apply {
+            scaleType = PreviewView.ScaleType.FIT_CENTER
+            // Screen stays awake while this camera view is on screen (AppleVis user LaBoheme,
+            // 2026-11-07: auto-lock locked the phone mid-task). Android clears it on its own
+            // when the view leaves the screen or the app goes to the background.
+            keepScreenOn = true
+        }
     }
 
     var phase by remember { mutableStateOf(AimPhase.CHOOSING) }
@@ -108,6 +138,30 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
     var typed by remember { mutableStateOf("") }
     var listening by remember { mutableStateOf(false) }
     var recent by remember { mutableStateOf(AimRecent.load(context)) }
+
+    // Test builds only: `-e aimPreviewTaken true` opens Picture Taken with a
+    // long description, so a phone check needs no camera aiming (2026-11-03).
+    var previewPhoto by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var fakeStart by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        val debuggable = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        var c: Context? = context
+        while (c is android.content.ContextWrapper && c !is android.app.Activity) c = c.baseContext
+        val activity = c as? android.app.Activity
+        val fakeWord = activity?.intent?.getStringExtra("aimFakeFind")
+        if (debuggable && !fakeWord.isNullOrBlank()) {
+            AimFake.setUp(context, fakeWord)
+            fakeStart = fakeWord
+        }
+        if (debuggable && activity?.intent?.getStringExtra("aimPreviewTaken") == "true") {
+            previewPhoto = android.graphics.Bitmap.createBitmap(1200, 900, android.graphics.Bitmap.Config.ARGB_8888)
+                .apply { eraseColor(android.graphics.Color.DKGRAY) }
+            status = List(5) {
+                "A soft white stuffed bunny with long floppy ears sits on a wooden table next to a blue mug, a pair of glasses and a stack of mail."
+            }.joinToString(" ") + " END OF DESCRIPTION. Saved to your photos with its description."
+            phase = AimPhase.TAKEN
+        }
+    }
 
     val spoken by pipeline.spoken.collectAsState()
     val countdownWord by pipeline.countdownWord.collectAsState()
@@ -132,7 +186,7 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
     ) { granted ->
         micAllowed = granted
         if (!granted) {
-            status = "I need permission to use the microphone. You can still type it below."
+            status = AppLang.str(R.string.g_aim_mic_denied)
             speaker.speak(status)
         }
     }
@@ -143,6 +197,7 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
             pipeline.shutdown()
             listener.close()
             speaker.shutdown()
+            AimNames.translate = null
         }
     }
 
@@ -151,7 +206,12 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
         phase = AimPhase.AIMING
         pipeline.aimAt(s)
         pipeline.start(owner, previewView)
-        scope.launch { speaker.speakAndWait(AimPhrases.intro(s), timeoutMs = 6000) }
+        scope.launch {
+            // The object's name in the app's language before the first line is said.
+            withContext(kotlinx.coroutines.Dispatchers.IO) { AimNames.warm(s) }
+            val intro = if (s is AimSubject.Described) AimAsk.intro(s.word, pipeline.lookSeconds()) else AimPhrases.intro(s)
+            speaker.speakAndWait(intro, timeoutMs = 9000)
+        }
     }
 
     fun backToChoices() {
@@ -163,14 +223,44 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
         phase = AimPhase.CHOOSING
     }
 
-    fun findTyped(word: String) {
+    /** [word] in English for the finder; [asked] is what the person typed or said. */
+    fun findTyped(word: String, asked: String = word) {
         val match = AimVocabulary.match(word, pipeline.classNames)
-        if (match == null) {
-            status = AimPhrases.cantLookFor(AimVocabulary.normalize(word))
+        val said = AimVocabulary.normalize(word)
+        if (match == null && said.isNotBlank() && pipeline.canDescribe()) {
+            // No name for it in the finder: the describing model looks instead.
+            beginAiming(AimSubject.Described(said))
+        } else if (match == null) {
+            // A Spanish app repeats the person's own word, not the finder's English for it.
+            status = AimPhrases.cantLookFor(if (AppLang.isSpanish) asked else AimVocabulary.normalize(word))
             speaker.speak(status)
         } else {
             beginAiming(AimSubject.Obj(match))
         }
+    }
+
+    /**
+     * What the person typed or said, in Your language, put into English first so the finder's
+     * English word list (AimVocabulary, AimAsk) can match it: "taza" -> "cup".
+     */
+    fun findInYourLanguage(word: String) {
+        val lang = speaker.outputLanguage()
+        if (lang == "en") { findTyped(word); return }
+        scope.launch {
+            val english = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                AimInput.toEnglish(word, lang) { w, from ->
+                    com.mattmacosko.realtimeaicam.translation.YourLanguage.translateBlocking(w, from, "en")
+                }
+            }
+            android.util.Log.i("HelpMeAim", "target [$lang] \"$word\" -> \"$english\" -> ${AimVocabulary.match(english, pipeline.classNames)}")
+            findTyped(english, word)
+        }
+    }
+
+    LaunchedEffect(fakeStart) {
+        val w = fakeStart ?: return@LaunchedEffect
+        delay(2000)
+        findInYourLanguage(w)
     }
 
     /** Ask, beep, listen, look it up — the iPhone's Something Else flow. */
@@ -189,12 +279,12 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
             // ones when it stops. Matt asked for this on the iPhone.
             AimBeep.play(context, AimTones.start)
             delay((AimTones.duration * 1000).toLong())
-            val heard = listener.listen()
+            val heard = listener.listen(speaker.outputLanguage())
             AimBeep.play(context, AimTones.end)
             listening = false
             val result = AimListening.result(heard ?: "", failed = heard == null)
             if (result is AimListening.Result.Heard) {
-                findTyped(result.transcript)
+                findInYourLanguage(result.transcript)
             } else {
                 status = AimListening.reply(result) ?: AimPhrases.didntCatch
                 speaker.speak(status)
@@ -214,8 +304,13 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
     LaunchedEffect(done) {
         if (done != null && phase == AimPhase.AIMING) {
             status = done ?: ""
-            (subject as? AimSubject.Obj)?.let {
-                recent = AimRecent.updated(recent, it.match.spokenName)
+            val word = when (val s = subject) {
+                is AimSubject.Obj -> s.match.spokenName
+                is AimSubject.Described -> s.word
+                else -> null
+            }
+            word?.let {
+                recent = AimRecent.updated(recent, it)
                 AimRecent.save(context, recent)
             }
             phase = AimPhase.TAKEN
@@ -240,20 +335,20 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
                 typed = typed,
                 onTyped = { typed = it },
                 onListen = { listen() },
-                onSubmit = { if (typed.isNotBlank()) findTyped(typed) },
+                onSubmit = { if (typed.isNotBlank()) findInYourLanguage(typed) },
                 onBack = { backToChoices() },
                 recent = recent,
                 onPickRecent = { findTyped(it) },
                 onClearRecent = {
                     recent = emptyList()
                     AimRecent.save(context, recent)
-                    speaker.speak("Recent items cleared")
+                    speaker.speak(AppLang.str(R.string.g_aim_recent_cleared))
                 },
             )
 
             AimPhase.AIMING -> Aiming(
                 previewView = previewView,
-                subjectName = subject?.spokenName ?: "your subject",
+                subjectName = subject?.spokenName ?: stringResource(R.string.g_aim_your_subject),
                 isFace = subject is AimSubject.Face,
                 isFront = isFront,
                 torchOn = torchOn,
@@ -266,21 +361,32 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
             )
 
             AimPhase.TAKEN -> Taken(
-                photo = lastPhoto,
+                photo = lastPhoto ?: previewPhoto,
                 statusText = status,
-                subjectName = subject?.spokenName ?: "the same thing",
+                subjectName = subject?.spokenName ?: stringResource(R.string.g_aim_same_thing),
                 onTakeAnother = {
                     val s = subject
                     if (s != null) {
                         pipeline.takeAnother()
                         phase = AimPhase.AIMING
                         pipeline.start(owner, previewView)
-                        scope.launch { speaker.speakAndWait(AimPhrases.intro(s), timeoutMs = 6000) }
+                        scope.launch {
+                            withContext(kotlinx.coroutines.Dispatchers.IO) { AimNames.warm(s) }
+                            speaker.speakAndWait(AimPhrases.intro(s), timeoutMs = 6000)
+                        }
                     }
                 },
                 onBack = { backToChoices() },
             )
         }
+        // Can't be heard? Say why (2026-11-04). The beeps play on the same volume.
+        com.mattmacosko.realtimeaicam.ui.SpeechProblemBanner(
+            speaker,
+            Modifier
+                .align(Alignment.TopCenter)
+                .liveSafePadding(top = true)
+                .padding(top = 90.dp, start = 20.dp, end = 20.dp),
+        )
     }
 }
 
@@ -293,7 +399,7 @@ private fun TopBar(title: String, backLabel: String, onBack: () -> Unit) {
     // only centres it when the back button happens to be exactly that wide,
     // which it never is.
     Box(
-        Modifier.fillMaxWidth().statusBarsPadding().padding(top = 8.dp),
+        Modifier.fillMaxWidth().liveSafePadding(top = true).padding(top = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -301,10 +407,13 @@ private fun TopBar(title: String, backLabel: String, onBack: () -> Unit) {
             color = Color.White,
             fontSize = 18.sp,
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.semantics { heading() },
+            textAlign = TextAlign.Center,
+            // Clear of the back pill on both sides, so a longer Spanish title
+            // ("Ayúdame a apuntar") wraps instead of running under it.
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 100.dp).semantics { heading() },
         )
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-            SmallButton("‹ Back", backLabel, onBack)
+            SmallButton(stringResource(R.string.g_aim_back_chevron), backLabel, onBack)
         }
     }
 }
@@ -382,12 +491,12 @@ private fun Choices(
     onSomethingElse: () -> Unit,
 ) {
     Column(
-        Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = 16.dp),
+        Modifier.fillMaxSize().liveSafePadding(horizontal = true, bottom = true, navOnly = true).padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        TopBar("Help Me Aim", "Back to home", onBack)
+        TopBar(stringResource(R.string.g_aim_title), stringResource(R.string.g_aim_back_to_home), onBack)
         Text(
-            "What do you want a picture of?",
+            stringResource(R.string.g_aim_choose_heading),
             color = Color.White,
             fontSize = 22.sp,
             fontWeight = FontWeight.SemiBold,
@@ -398,16 +507,16 @@ private fun Choices(
         // the middle of the screen rather than crowding the top.
         Spacer(Modifier.weight(1f))
         AimBigButton(
-            "🙂", "Face", IosPink,
-            "Finds faces and talks you into the shot, then takes the picture", onFace,
+            "🙂", stringResource(R.string.g_aim_face_title), IosPink,
+            stringResource(R.string.g_aim_face_hint), onFace,
         )
         AimBigButton(
-            "🖼️", "Picture or Page", IosBlue,
-            "Finds a page, a sign or a picture on the wall and gets all of it in the shot", onPage,
+            "🖼️", stringResource(R.string.g_aim_page_title), IosBlue,
+            stringResource(R.string.g_aim_page_hint), onPage,
         )
         AimBigButton(
-            "🔎", "Something Else", IosOrange,
-            "Say what you're looking for, like keys or a cup", onSomethingElse,
+            "🔎", stringResource(R.string.g_aim_else_title), IosOrange,
+            stringResource(R.string.g_aim_else_hint), onSomethingElse,
         )
         Spacer(Modifier.weight(1f))
     }
@@ -427,12 +536,12 @@ private fun Asking(
     onClearRecent: () -> Unit = {},
 ) {
     Column(
-        Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = 16.dp),
+        Modifier.fillMaxSize().liveSafePadding(horizontal = true, bottom = true, navOnly = true).padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        TopBar("Something Else", "Back to choices", onBack)
+        TopBar(stringResource(R.string.g_aim_else_title), stringResource(R.string.g_aim_back_to_choices), onBack)
         Text(
-            "What are you looking for?",
+            stringResource(R.string.g_aim_ask_heading),
             color = Color.White,
             fontSize = 22.sp,
             fontWeight = FontWeight.SemiBold,
@@ -440,11 +549,11 @@ private fun Asking(
         )
         AimBigButton(
             emoji = if (listening) "\uD83D\uDC42" else "\uD83C\uDF99\uFE0F",
-            title = if (listening) "Listening… tap to stop" else AimPhrases.speakTitle,
+            title = if (listening) stringResource(R.string.g_aim_listening_title) else stringResource(R.string.g_aim_speak_title),
             color = if (listening) IosRed else IosPurple,
-            hint = if (listening) "Stops listening now" else AimPhrases.speakHint,
+            hint = if (listening) stringResource(R.string.g_aim_listening_hint) else stringResource(R.string.g_aim_speak_hint),
             onClick = onListen,
-            label = if (listening) "Listening, tap to stop" else AimPhrases.speakLabel,
+            label = if (listening) stringResource(R.string.g_aim_listening_label) else stringResource(R.string.g_aim_speak_label),
         )
         if (status.isNotEmpty()) {
             Text(
@@ -464,20 +573,24 @@ private fun Asking(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            val typeDescription = stringResource(R.string.g_aim_type_description)
             OutlinedTextField(
                 value = typed,
                 onValueChange = onTyped,
                 singleLine = true,
-                label = { Text("Or type it") },
+                label = { Text(stringResource(R.string.g_aim_type_label)) },
                 modifier = Modifier
                     .weight(1f)
-                    .semantics { contentDescription = "Or type what you're looking for" },
+                    .semantics { contentDescription = typeDescription },
             )
-            Button(onClick = onSubmit, enabled = typed.isNotBlank()) { Text("Find") }
+            Button(onClick = onSubmit, enabled = typed.isNotBlank()) { Text(stringResource(R.string.g_aim_find)) }
         }
         if (recent.isNotEmpty()) {
+            val names by androidx.compose.runtime.produceState(emptyMap<String, String>(), recent) {
+                value = withContext(kotlinx.coroutines.Dispatchers.IO) { recent.associateWith { AimNames.bare(it) } }
+            }
             Text(
-                "Found before",
+                stringResource(R.string.g_aim_found_before),
                 color = Color.White,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -490,9 +603,11 @@ private fun Asking(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 for (word in recent) {
-                    SmallButton(word.replaceFirstChar { it.uppercase() }, "Look for $word") { onPickRecent(word) }
+                    // The finder's English word, shown in the app's language once translated.
+                    val name = names[word] ?: word
+                    SmallButton(name.replaceFirstChar { it.uppercase() }, stringResource(R.string.g_aim_look_for, name)) { onPickRecent(word) }
                 }
-                SmallButton("Clear list", "Clear recent items", onClearRecent)
+                SmallButton(stringResource(R.string.g_aim_clear_list), stringResource(R.string.g_aim_clear_recent), onClearRecent)
             }
         }
         Spacer(Modifier.weight(1f))
@@ -513,6 +628,7 @@ private fun Aiming(
     onToggleCamera: () -> Unit,
     onToggleTorch: () -> Unit,
 ) {
+    val cameraDescription = stringResource(R.string.g_aim_camera_description, subjectName)
     Box(Modifier.fillMaxSize()) {
         AndroidView(
             factory = { previewView },
@@ -520,30 +636,29 @@ private fun Aiming(
                 .fillMaxSize()
                 .pointerInput(Unit) { detectTapGestures(onDoubleTap = { onShootNow() }) }
                 .semantics {
-                    contentDescription = "Camera, looking for $subjectName. " +
-                        "Double tap to take the picture now"
+                    contentDescription = cameraDescription
                 },
         )
 
         Column(Modifier.fillMaxSize()) {
             Row(
-                Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp),
+                Modifier.fillMaxWidth().liveSafePadding(top = true).padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                SmallButton("Back", "Back to choices", onBack)
+                SmallButton(stringResource(R.string.g_aim_back), stringResource(R.string.g_aim_back_to_choices), onBack)
                 Spacer(Modifier.weight(1f))
                 if (isFace) {
                     SmallButton(
-                        if (isFront) "Back cam" else "Front cam",
-                        if (isFront) "Switch to back camera" else "Switch to front camera",
+                        stringResource(if (isFront) R.string.g_aim_back_cam else R.string.g_aim_front_cam),
+                        stringResource(if (isFront) R.string.g_aim_switch_back else R.string.g_aim_switch_front),
                         onToggleCamera,
                     )
                 }
                 if (!isFront) {
                     SmallButton(
-                        if (torchOn) "🔦 On" else "🔦 Off",
-                        if (torchOn) "Flashlight, on" else "Flashlight, off",
+                        stringResource(if (torchOn) R.string.g_aim_torch_on_pill else R.string.g_aim_torch_off_pill),
+                        stringResource(if (torchOn) R.string.g_aim_torch_on_label else R.string.g_aim_torch_off_label),
                         onToggleTorch,
                     )
                 }
@@ -570,7 +685,7 @@ private fun Aiming(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 24.dp)
-                    .navigationBarsPadding()
+                    .liveSafePadding(horizontal = true, bottom = true, navOnly = true)
                     .clip(RoundedCornerShape(14.dp))
                     .background(Color.Black.copy(alpha = 0.55f))
                     .padding(12.dp),
@@ -585,7 +700,7 @@ private fun Aiming(
                     textAlign = TextAlign.Center,
                 )
                 Text(
-                    "Double tap anywhere to take it now",
+                    stringResource(R.string.g_aim_double_tap_now),
                     color = Color.White.copy(alpha = 0.8f),
                     fontSize = 13.sp,
                 )
@@ -603,14 +718,17 @@ private fun Taken(
     onBack: () -> Unit,
 ) {
     Column(
-        Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = 16.dp),
+        // Scrolls: a long description was cut off under the photo (Matt, 2026-11-03).
+        Modifier.fillMaxSize().liveSafePadding(horizontal = true, bottom = true, navOnly = true)
+            .verticalScroll(androidx.compose.foundation.rememberScrollState())
+            .padding(horizontal = 16.dp).padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        TopBar("Picture Taken", "Back to choices", onBack)
+        TopBar(stringResource(R.string.g_aim_taken_title), stringResource(R.string.g_aim_back_to_choices), onBack)
         if (photo != null) {
             androidx.compose.foundation.Image(
                 bitmap = photo.asImageBitmap(),
-                contentDescription = "The picture you just took",
+                contentDescription = stringResource(R.string.g_aim_photo_description),
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -627,9 +745,14 @@ private fun Taken(
             textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
         )
-        AimBigButton("📸", "Take Another", IosGreen, "Aim at $subjectName again", onTakeAnother)
-        AimBigButton("↩️", "Back", IosGray, "Back to the three choices", onBack)
-        Spacer(Modifier.weight(1f))
+        AimBigButton(
+            "📸", stringResource(R.string.g_aim_take_another), IosGreen,
+            stringResource(R.string.g_aim_take_another_hint, subjectName), onTakeAnother,
+        )
+        AimBigButton(
+            "↩️", stringResource(R.string.g_aim_back), IosGray,
+            stringResource(R.string.g_aim_back_to_three), onBack,
+        )
     }
 }
 
@@ -643,7 +766,7 @@ class AimListener(private val context: Context) {
     val available: Boolean get() = SpeechRecognizer.isRecognitionAvailable(context)
 
     /** The transcript, or null when nothing usable was heard. */
-    suspend fun listen(): String? {
+    suspend fun listen(language: String = "en"): String? {
         if (!available) return null
         val done = CompletableDeferred<String?>()
         val r = SpeechRecognizer.createSpeechRecognizer(context).also { recognizer = it }
@@ -670,6 +793,8 @@ class AimListener(private val context: Context) {
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
             )
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            // Your language: listen for it (the phone's own language otherwise, as before).
+            if (language != "en") putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
                 (AimListening.silence * 1000).toLong(),
@@ -686,5 +811,16 @@ class AimListener(private val context: Context) {
     fun close() {
         recognizer?.destroy()
         recognizer = null
+    }
+}
+
+/** Help Me Aim input in Your language, put into English for the finder. Pure, unit tested. */
+object AimInput {
+    /** [translate] (text, fromLanguage) -> English or null. Falls back to what was said. */
+    fun toEnglish(word: String, lang: String, translate: (String, String) -> String?): String {
+        val w = word.trim()
+        if (lang == "en" || w.isEmpty()) return w
+        val out = translate(w, lang)?.trim()?.trimEnd('.', '!', '?')
+        return if (out.isNullOrBlank()) w else out
     }
 }

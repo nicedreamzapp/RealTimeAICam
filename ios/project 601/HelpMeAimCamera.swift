@@ -26,7 +26,74 @@ final class AimCameraView: UIView {
     private let sessionQueue = DispatchQueue(label: "aim.camera.session")
     private let videoQueue = DispatchQueue(label: "aim.camera.video", qos: .userInitiated)
     private var device: AVCaptureDevice?
-    private var rotation: AVCaptureDevice.RotationCoordinator?
+    /// The coordinator and this camera's upright angle are written on the
+    /// session queue and read on the video queue every frame: one lock.
+    private let turnLock = NSLock()
+    private var _rotation: AVCaptureDevice.RotationCoordinator?
+    private var _uprightAngle: CGFloat = AimHold.portraitAngle
+    private var rotation: AVCaptureDevice.RotationCoordinator? {
+        get { turnLock.lock(); defer { turnLock.unlock() }; return _rotation }
+        set { turnLock.lock(); _rotation = newValue; turnLock.unlock() }
+    }
+    private var uprightAngle: CGFloat {
+        get { turnLock.lock(); defer { turnLock.unlock() }; return _uprightAngle }
+        set { turnLock.lock(); _uprightAngle = newValue; turnLock.unlock() }
+    }
+    /// Each camera's upright angle once worked out, kept for the next time
+    /// that camera opens (a flip made while tilted can't work it out).
+    nonisolated(unsafe) private static var learnedUpright: [AVCaptureDevice.Position: CGFloat] = [:]
+    private static let learnedLock = NSLock()
+    private var framesSinceLearn = 0
+    private var pendingUpright: CGFloat?
+    private var pendingCount = 0
+    /// This camera's portrait angle; 90 on older iPhones, not on every camera
+    /// (the iPhone 18's front one, 2026-11-08). From the coordinator.
+    private var previewObservation: NSKeyValueObservation?
+
+    private static func learned(_ position: AVCaptureDevice.Position) -> CGFloat? {
+        learnedLock.lock(); defer { learnedLock.unlock() }
+        return learnedUpright[position]
+    }
+
+    private static func remember(_ angle: CGFloat, for position: AVCaptureDevice.Position) {
+        learnedLock.lock(); learnedUpright[position] = angle; learnedLock.unlock()
+    }
+
+    /// Twice a second: if how the phone is held now shows a different upright
+    /// angle for this camera (it was guessed while tilted), correct it.
+    private func relearnUpright() {
+        framesSinceLearn += 1
+        guard framesSinceLearn >= 15 else { return }
+        framesSinceLearn = 0
+        // Back cameras are all upright at 90; only the front camera differs
+        // (iPhone 18). A turn makes the coordinator lag gravity for a moment,
+        // so a new angle counts only after three matching checks in a row
+        // (1.5 s); one lagging read once relearned the back camera as 0 and
+        // then 270 (iPhone 18, 2026-11-08).
+        guard position == .front,
+              let level = rotation?.videoRotationAngleForHorizonLevelCapture,
+              let g = motion.deviceMotion?.gravity,
+              let up = AimHold.upright(levelAngle: level, gravity: (g.x, g.y, g.z), front: true),
+              up != uprightAngle
+        else { pendingUpright = nil; pendingCount = 0; return }
+        if pendingUpright == up { pendingCount += 1 } else { pendingUpright = up; pendingCount = 1 }
+        guard pendingCount >= 3 else { return }
+        pendingUpright = nil; pendingCount = 0
+        uprightAngle = up
+        Self.remember(up, for: position)
+        sessionQueue.async { [weak self] in
+            guard let self, let connection = videoOutput.connection(with: .video),
+                  connection.isVideoRotationAngleSupported(up) else { return }
+            connection.videoRotationAngle = up
+        }
+        AimDevLog.note("[camera] relearned upright=\(Int(up))")
+    }
+
+    /// The on-screen picture's turn; it follows the screen (portrait or landscape).
+    private func applyPreviewAngle(_ angle: CGFloat) {
+        guard let connection = cachedPreviewLayer?.connection, connection.isVideoRotationAngleSupported(angle) else { return }
+        connection.videoRotationAngle = angle
+    }
     private var position: AVCaptureDevice.Position = .back
     private var configured = false
     private let motion = CMMotionManager()
@@ -62,8 +129,8 @@ final class AimCameraView: UIView {
     /// Portrait unless the phone is clearly on its side (see AimHold).
     private var holdAngle: CGFloat {
         let g = motion.deviceMotion?.gravity
-        return AimHold.captureAngle(levelAngle: rotation?.videoRotationAngleForHorizonLevelCapture,
-                                    gravity: g.map { ($0.x, $0.y, $0.z) })
+        return AimHold.captureAngle(levelAngle: rotation?.videoRotationAngleForHorizonLevelCapture, upright: uprightAngle,
+                                    gravity: g.map { ($0.x, $0.y, $0.z) }, front: position == .front)
     }
 
     /// Dev diagnostics.
@@ -96,8 +163,10 @@ final class AimCameraView: UIView {
     func stop() {
         setTorch(false)
         motion.stopDeviceMotionUpdates()
-        sessionQueue.async { [weak self] in
-            guard let self, session.isRunning else { return }
+        // The session, not self, is captured: backing out during startup must
+        // still stop the camera (else it, and ScreenAwake, stay on).
+        sessionQueue.async { [session] in
+            guard session.isRunning else { return }
             session.stopRunning()
         }
     }
@@ -118,7 +187,8 @@ final class AimCameraView: UIView {
         else { return }
         session.addInput(input)
         device = camera
-        rotation = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: nil)
+        rotation = nil
+        uprightAngle = Self.learned(camera.position) ?? AimHold.portraitAngle
 
         if let _ = try? camera.lockForConfiguration() {
             if camera.isFocusModeSupported(.continuousAutoFocus) { camera.focusMode = .continuousAutoFocus }
@@ -139,16 +209,45 @@ final class AimCameraView: UIView {
         }
 
         if let connection = videoOutput.connection(with: .video) {
-            // 90° = portrait for both cameras. The UI is portrait-only on iPhone.
+            // Upright for now; set to this camera's own upright angle below.
             if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
             if connection.isVideoMirroringSupported {
                 connection.automaticallyAdjustsVideoMirroring = false
                 connection.isVideoMirrored = position == .front
             }
         }
+        // The coordinator (made on the main thread, with the preview layer)
+        // knows how THIS camera is mounted (the iPhone 18's front camera is
+        // upright at 0, not 90). Its preview angle follows the screen, which
+        // turns to landscape here (LaBoheme, 2026-11-08); the analysed frames
+        // stay at the camera's upright angle so the steering math holds.
         DispatchQueue.main.async { [weak self] in
-            if let preview = self?.cachedPreviewLayer?.connection, preview.isVideoRotationAngleSupported(90) {
-                preview.videoRotationAngle = 90
+            guard let self, let layer = cachedPreviewLayer else { return }
+            let coordinator = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: layer)
+            let preview = AimHold.norm(coordinator.videoRotationAngleForHorizonLevelPreview)
+            let g = motion.deviceMotion?.gravity
+            // Worked out from how the phone is held (no screen involved);
+            // the preview angle only when that is unclear and the screen is
+            // portrait, else the usual 90.
+            let portraitScreen = window?.windowScene?.effectiveGeometry.interfaceOrientation.isPortrait ?? false
+            let up = camera.position == .back ? AimHold.portraitAngle
+                : AimHold.upright(levelAngle: coordinator.videoRotationAngleForHorizonLevelCapture,
+                                     gravity: g.map { ($0.x, $0.y, $0.z) }, front: camera.position == .front)
+                ?? (portraitScreen ? preview : Self.learned(camera.position) ?? AimHold.portraitAngle)
+            applyPreviewAngle(preview)
+            previewObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) { [weak self] c, _ in
+                let angle = AimHold.norm(c.videoRotationAngleForHorizonLevelPreview)
+                DispatchQueue.main.async { self?.applyPreviewAngle(angle) }
+            }
+            sessionQueue.async { [weak self] in
+                guard let self, device === camera else { return }
+                rotation = coordinator
+                uprightAngle = up
+                Self.remember(up, for: camera.position)
+                if let connection = videoOutput.connection(with: .video), connection.isVideoRotationAngleSupported(up) {
+                    connection.videoRotationAngle = up
+                }
+                AimDevLog.note("[camera] \(position == .front ? "front" : "back") upright=\(Int(up)) preview=\(Int(preview))")
             }
         }
         // 12 MP, not 48: a burst of five 48 MP frames is slow and huge, and
@@ -181,15 +280,21 @@ final class AimCameraView: UIView {
                 DispatchQueue.main.async { completion([]) }
                 return
             }
-            let angle = holdAngle
-            if connection.isVideoRotationAngleSupported(angle) {
-                connection.videoRotationAngle = angle
-            }
-            // Saved un-mirrored, like the Camera app's default.
+            // Saved un-mirrored, like the Camera app's default. Mirroring is
+            // set BEFORE the angle: on the front camera, changing it after
+            // undid the landscape angle and the photo came out sideways
+            // (iPhone 18, 2026-11-08: holdAngle 180, saved as portrait).
             if connection.isVideoMirroringSupported {
                 connection.automaticallyAdjustsVideoMirroring = false
                 connection.isVideoMirrored = false
             }
+            let angle = holdAngle
+            AimDevLog.note("[capture] device=\(device?.deviceType.rawValue ?? "?")")
+            if connection.isVideoRotationAngleSupported(angle) {
+                connection.videoRotationAngle = angle
+            }
+            AimDevLog.note("[capture] want=\(Int(angle)) supported=\(connection.isVideoRotationAngleSupported(angle)) "
+                + "got=\(Int(connection.videoRotationAngle)) mirrored=\(connection.isVideoMirrored)")
             let group = DispatchGroup()
             let lock = NSLock()
             var results = [Data?](repeating: nil, count: count)
@@ -235,11 +340,12 @@ final class AimCameraView: UIView {
 extension AimCameraView: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from _: AVCaptureConnection) {
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        relearnUpright()
         // Landscape steering is only worked out for the back camera; the
         // front (selfie) camera is treated as held upright.
         var turns = 0
         if position == .back {
-            turns = AimSteering.quarterTurns(levelAngle: holdAngle)
+            turns = AimSteering.quarterTurns(levelAngle: holdAngle - uprightAngle + AimHold.portraitAngle)
         }
         onFrame?(buffer, turns)
     }

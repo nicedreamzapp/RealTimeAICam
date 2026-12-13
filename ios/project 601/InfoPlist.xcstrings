@@ -1,0 +1,74 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "NSCameraUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La cámara lee y traduce texto en voz alta, describe escenas, anuncia los objetos a tu alrededor y te deja hablar de lo que ve en Live Cam. Todo funciona en este teléfono; no se sube nada."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The camera reads and translates text out loud, describes scenes, announces the objects around you, and lets you talk about what it sees in Live Cam. Everything runs on this phone; nothing is uploaded."
+          }
+        }
+      }
+    },
+    "NSMicrophoneUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El micrófono escucha las preguntas que haces en voz alta: mientras mantienes presionado el botón de preguntar y todo el tiempo que Live Cam está abierto. No se graba ni se envía nada."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The mic hears the questions you ask out loud: while you hold the ask button, and the whole time Live Cam is open. Nothing is recorded or sent."
+          }
+        }
+      }
+    },
+    "NSPhotoLibraryAddUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ayúdame a apuntar guarda en tu fototeca las fotos que tomas. No se sube nada."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Help Me Aim saves the pictures you take to your photo library. Nothing is uploaded."
+          }
+        }
+      }
+    },
+    "NSSpeechRecognitionUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tus preguntas habladas se convierten en texto en este teléfono, sin internet. No se envía nada."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your spoken questions are turned into text on this phone, offline. Nothing is sent anywhere."
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

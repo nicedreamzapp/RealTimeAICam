@@ -4,6 +4,25 @@ import PhotosUI
 import Speech
 import SwiftUI
 
+/// Which way the merged Read button opens: English, or translating.
+enum ReaderLanguage {
+    static let key = "readerLanguageMode"
+    static let fromKey = "translateFromLanguage"
+    /// Translating, or reading English as it is. With Your language other than
+    /// English (2026-11-04) an English page is translated too: the screen opens
+    /// translating from English. With Your language English nothing changes.
+    static var opensTranslating: Bool {
+        let d = UserDefaults.standard
+        let yours = YourLanguage.activeCode
+        if d.string(forKey: key) == "translate" {
+            return d.string(forKey: fromKey) == "en" ? yours != YourLanguageRules.english : true
+        }
+        guard yours != YourLanguageRules.english else { return false }
+        d.set("en", forKey: fromKey)
+        return true
+    }
+}
+
 enum OCRMode {
     case english
     case spanishToEnglish
@@ -107,7 +126,7 @@ struct TranslationActionsPopup: View {
 
             // Glass popup
             VStack(spacing: 20) {
-                Text("Translation Ready")
+                Text(L("Translation Ready"))
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundColor(.white)
 
@@ -122,7 +141,7 @@ struct TranslationActionsPopup: View {
                         HStack {
                             Image(systemName: "doc.on.doc.fill")
                                 .font(.system(size: 18))
-                            Text("Copy Translation")
+                            Text(L("Copy Translation"))
                                 .font(.system(size: 17, weight: .medium))
                         }
                         .foregroundColor(.white)
@@ -147,7 +166,7 @@ struct TranslationActionsPopup: View {
                         HStack {
                             Image(systemName: "eye.fill")
                                 .font(.system(size: 18))
-                            Text("Continue Reading")
+                            Text(L("Continue Reading"))
                                 .font(.system(size: 17, weight: .medium))
                         }
                         .foregroundColor(.white)
@@ -172,7 +191,7 @@ struct TranslationActionsPopup: View {
                         HStack {
                             Image(systemName: "arrow.clockwise.circle.fill")
                                 .font(.system(size: 18))
-                            Text("New Scan")
+                            Text(L("New Scan"))
                                 .font(.system(size: 17, weight: .medium))
                         }
                         .foregroundColor(.white)
@@ -218,6 +237,8 @@ struct LiveOCRView: View {
 
     @State private var showTextOverlay = true
     @State private var isSpeaking = false
+    /// Read's opening hint, waiting its moment; cancelled when Read is left (11/04 review).
+    @State private var readHintTask: Task<Void, Never>?
     @State private var showSettings = false
     @State private var cameraPreviewRef: CameraPreviewView?
     @State private var showTranslationPopup = false
@@ -243,12 +264,20 @@ struct LiveOCRView: View {
     @State private var scannedSummary = ""
     @State private var scannedText = ""
     @State private var isScanning = false
+    /// Bumps on Next shot, so a translation that lands late is never said over the new one.
+    @State private var sayGeneration = 0
     // The still we just captured, held on screen (and soon, asked about)
     // until Next shot. nil means the live camera is showing.
     @State private var frozenPhoto: UIImage?
     @State private var isListening = false
     @State private var isAsking = false
     @StateObject private var listener = SpeechRecognizer()
+    @ObservedObject private var yourLanguage = YourLanguage.shared
+    /// Redraws the screen's own words when the app's language changes.
+    @ObservedObject private var appLang = AppLangObserver.shared
+    /// The language `scannedSummary` is in (the app's for its own lines, the answer's
+    /// otherwise), so Say it again uses a voice for it.
+    @State private var scannedSummaryLang = YourLanguageRules.english
     /// A question typed instead of spoken (Kareen, 2026-09-25).
     @State private var typedQuestion = ""
     @FocusState private var typingQuestion: Bool
@@ -262,8 +291,8 @@ struct LiveOCRView: View {
     /// Tap to read / Auto read / Mute, the small button next to Speak (Matt,
     /// 2026-10-23). Shared by the text reader and the translator, remembered
     /// across launches.
-    @AppStorage(ReadMode.storageKey) private var readModeRaw = ReadMode.tap.rawValue
-    private var readMode: ReadMode { ReadMode(rawValue: readModeRaw) ?? .tap }
+    @AppStorage(ReadMode.storageKey) private var readModeRaw = ReadMode.defaultMode.rawValue
+    private var readMode: ReadMode { ReadMode.from(stored: readModeRaw) }
     /// Decides when Auto read has genuinely new, steady text to say.
     @State private var autoGate = AutoReadGate()
     @State private var autoReadTask: Task<Void, Never>?
@@ -292,7 +321,7 @@ struct LiveOCRView: View {
         // Mail mode is aim-then-capture, so the screen is silent until the shutter
         // is pressed. Say so, otherwise holding a letter up looks like a dead app.
         scannedSummary.isEmpty
-            ? "Point at anything, then press What's this?"
+            ? L("Point at anything, then press What's this?")
             : scannedSummary
     }
 
@@ -329,12 +358,26 @@ struct LiveOCRView: View {
         // Wipe the last page before the new one arrives. Anything left on screen
         // during the scan is from a different piece of paper.
         scannedText = ""
-        scannedSummary = "Working it out…"
+        showStatus("Working it out…")
+
+        #if DEBUG
+        // Simulator only (no camera, no model there): RTCAM_FAKE_ANSWER is what the
+        // model "said", so the path from the answer to the person can be tested.
+        if let fake = ProcessInfo.processInfo.environment["RTCAM_FAKE_ANSWER"], !fake.isEmpty {
+            frozenPhoto = UIImage(systemName: "cup.and.saucer")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                RatePrompt.noteResult()
+                say(fake)
+            }
+            return
+        }
+        #endif
 
         cameraPreviewRef?.capturePhoto { image in
             guard let image else {
                 isScanning = false
-                scannedSummary = "The camera couldn't take the picture. Try again."
+                // Said as well as shown: a blind user can't see the screen.
+                sayApp("The camera couldn't take the picture. Try again.")
                 return
             }
             // Hold this exact frame on screen — it's what the model is looking at.
@@ -355,7 +398,7 @@ struct LiveOCRView: View {
     /// readers who get sent photos and have no way to know what is in them.
     private func describePickedPhoto(_ picked: UIImage) {
         guard let cg = picked.cgImage ?? ciBackedCGImage(picked) else {
-            say("That picture couldn't be opened.")
+            sayApp("That picture couldn't be opened.")
             return
         }
         viewModel.stopSpeaking()
@@ -363,7 +406,7 @@ struct LiveOCRView: View {
         cancelCountdown()
         isScanning = true
         scannedText = ""
-        scannedSummary = "Working it out…"
+        showStatus("Working it out…")
         frozenPhoto = picked
         canSavePhoto = false  // already in the library
         // The live camera has nothing to do with this one, so it stays running
@@ -377,7 +420,8 @@ struct LiveOCRView: View {
     private func readPickedPhoto(_ picked: UIImage) {
         scannedSummary = ""
         guard let cg = picked.cgImage ?? ciBackedCGImage(picked) else {
-            viewModel.speak(text: "That picture couldn't be opened.", voiceIdentifier: selectedVoiceIdentifier) {}
+            viewModel.speak(text: L("That picture couldn't be opened."), voiceIdentifier: selectedVoiceIdentifier,
+                            language: AppLang.code) {}
             return
         }
         viewModel.stopSpeaking()
@@ -386,8 +430,8 @@ struct LiveOCRView: View {
         viewModel.readStill(cg, mode: ocrMode) { found in
             guard found else {
                 isTranslating = false
-                viewModel.speak(text: "I couldn't find any words in that picture.",
-                                voiceIdentifier: selectedVoiceIdentifier) {}
+                viewModel.speak(text: L("I couldn't find any words in that picture."),
+                                voiceIdentifier: selectedVoiceIdentifier, language: AppLang.code) {}
                 return
             }
             let speakResult = {
@@ -438,12 +482,21 @@ struct LiveOCRView: View {
     /// if the model can't answer) it is the OCR path, exactly as before.
     private func analyze(_ image: CGImage, pauseCamera: Bool) {
         if #available(iOS 17.0, *), OnDeviceVisionNarrator.isBundled {
-            scannedSummary = "Working it out…"
+            showStatus("Working it out…")
+            // The model picked by hand isn't on the phone yet: said once, ahead of the answer,
+            // as one line (spoken on its own it was cut off by the answer).
+            let standIn = ModelPicker.fallbackStandIn()
             // Free the camera pipeline while the model thinks; it comes back
             // the moment the answer is spoken.
+            // The screen stays awake while the model answers, even with the camera
+            // paused (ScreenAwake; AppleVis user LaBoheme, 2026-11-07).
+            ScreenAwake.hold("analyze")
             if pauseCamera { cameraPreviewRef?.stopSession() }
             Task {
-                defer { if pauseCamera { cameraPreviewRef?.resumeSession() } }
+                defer {
+                    ScreenAwake.release("analyze")
+                    if pauseCamera { cameraPreviewRef?.resumeSession() }
+                }
                 // Measure the shot for the log and to route page vs scene. It
                 // never blocks: the model always gets to look and answer.
                 let gate = await Task.detached(priority: .userInitiated) {
@@ -471,7 +524,7 @@ struct LiveOCRView: View {
                 }
                 await MainActor.run {
                     if let said {
-                        say(Self.cutOffPrefix(looksLikePage ? gate.cutOffEdge : nil) + said)
+                        say(said, cutOff: looksLikePage ? gate.cutOffEdge : nil, standIn: standIn)
                         RatePrompt.noteResult()
                     } else {
                         readWithOCR(image)
@@ -492,7 +545,7 @@ struct LiveOCRView: View {
                 // The pattern-matched version is the floor, not the answer: it
                 // is what gets said if the model can't run or can't help.
                 let fallback = MailSummarizer.summarize(page.text).spoken
-                scannedSummary = "Working it out…"
+                showStatus("Working it out…")
 
                 guard #available(iOS 17.0, *) else {
                     say(fallback)
@@ -518,23 +571,121 @@ struct LiveOCRView: View {
     /// one shot and every bit of talking-you-into-position belongs to Help Me
     /// Aim, so the two modes never speak over each other — the complaint
     /// AppleVis already has about Black Lens.
-    private static func cutOffPrefix(_ edge: String?) -> String {
+    /// English keys; `say` puts them in the answer's language.
+    static func cutOffPrefix(_ edge: String?) -> String {
         switch edge {
-        case "top": "Cut off at the top. "
-        case "bottom": "Cut off at the bottom. "
-        case "left": "Cut off on the left. "
-        case "right": "Cut off on the right. "
+        case "top": "Cut off at the top."
+        case "bottom": "Cut off at the bottom."
+        case "left": "Cut off on the left."
+        case "right": "Cut off on the right."
         default: ""
         }
     }
 
+    /// The app's cut-off sentence in `lang` (bundled, en or es) ahead of the answer.
+    static func withPrefix(_ prefix: String, _ sentence: String, lang: String) -> String {
+        prefix.isEmpty ? sentence : AppLang.text(prefix, in: lang) + " " + sentence
+    }
+
     /// One place where a sentence becomes speech, so the model path and the
     /// fallback path can never drift apart.
-    private func say(_ sentence: String) {
+    /// Read opening (first-time-user test, 2026-11-04: a few seconds of silence): "Point the
+    /// camera at some text", once, unless text is already found or being read by then, and not
+    /// when the Language pill just swapped readers.
+    private func sayReadHintIfQuiet() {
+        let byPill = UICue.readerSwitchedByPill
+        UICue.readerSwitchedByPill = false
+        guard ocrMode != .mail, !byPill else { return }
+        readHintTask?.cancel()
+        readHintTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(UICue.readHintDelay * 1_000_000_000))
+            guard !Task.isCancelled, UICue.shouldSayReadHint(
+                hasText: !viewModel.recognizedText.isEmpty,
+                speaking: isSpeaking || viewModel.isSpeakingNow,
+                openedByLanguagePill: byPill) else { return }
+            await UICue.say(UICue.readHint, stillWanted: {
+                UICue.shouldSayReadHint(hasText: !viewModel.recognizedText.isEmpty,
+                                        speaking: isSpeaking || viewModel.isSpeakingNow,
+                                        openedByLanguagePill: false)
+            }) { text, lang in
+                viewModel.nextSpeechLanguage = lang
+                viewModel.speak(text: text, voiceIdentifier: selectedVoiceIdentifier) {}
+            }
+        }
+    }
+
+    /// Content: the model's answer (or the pattern summary), with the app's own cut-off
+    /// sentence ahead of it when the page runs off the frame.
+    /// `standIn`: the model answering while a hand pick downloads; its line goes ahead of the
+    /// answer as one spoken line, with the model's name in the answer's language.
+    private func say(_ sentence: String, cutOff edge: String? = nil, standIn: ModelLevel? = nil) {
+        let prefix = Self.cutOffPrefix(edge)
+        // The model writes English; Your language gets it translated first, shown
+        // and said in that language (~1 s, 2026-11-04). English: no change.
+        guard YourLanguage.activeCode != YourLanguageRules.english else {
+            let line = standIn.map { ModelPicker.fallbackLine($0, lang: YourLanguageRules.english) + " " + sentence } ?? sentence
+            if standIn != nil { ModelPicker.markFallbackSaid() }
+            sayNow(Self.withPrefix(prefix, line, lang: YourLanguageRules.english), language: YourLanguageRules.english)
+            return
+        }
+        let generation = sayGeneration
+        Task {
+            // A language the app ships (Spanish): the cut-off sentence is the bundled one, in
+            // whatever language the answer came out in. Any other: translated with the answer.
+            let shipped = AppLang.shipped.contains(YourLanguage.activeCode)
+            // Spanish: the bundled stand-in line with the Spanish model name, never machine-translated.
+            // Any other language: translated together with the answer.
+            let englishNotice = standIn.map { ModelPicker.fallbackLine($0, lang: YourLanguageRules.english) + " " } ?? ""
+            let out = await YourLanguage.intoActive(shipped ? sentence
+                : (prefix.isEmpty ? "" : prefix + " ") + englishNotice + sentence)
+            let body = shipped ? (standIn.map { ModelPicker.fallbackLine($0, lang: out.lang) + " " } ?? "") + out.text : out.text
+            let text = shipped ? Self.withPrefix(prefix, body, lang: out.lang) : body
+            await MainActor.run {
+                guard generation == sayGeneration else { return }
+                if standIn != nil { ModelPicker.markFallbackSaid() }
+                sayNow(text, language: out.lang)
+            }
+        }
+    }
+
+    /// The app's own line on What's this? (not the model's answer): shown and said in the app's
+    /// language, or in Your language when that is another language the translator has (UICue.line).
+    private func sayApp(_ english: String) {
+        let generation = sayGeneration
+        Task {
+            let out = await UICue.line(english)
+            await MainActor.run {
+                guard generation == sayGeneration else { return }
+                sayNow(out.text, language: out.lang)
+            }
+        }
+    }
+
+    /// English keys looked up when they are said (sayApp, showStatus, the cut-off sentences,
+    /// the countdown), not through L() at the call. Listed through L() here only so
+    /// ios/tools/es-strings.py counts them (missing / stale); never read at run time.
+    static let keysSaidByKey = [
+        L("That picture couldn't be opened."), L("The camera couldn't take the picture. Try again."),
+        L("I didn't catch that. Hold the button and ask again."),
+        L("Sorry, I couldn't work that out. Try asking again."),
+        L("Working it out…"), L("Thinking…"),
+        L("Cut off at the top."), L("Cut off at the bottom."), L("Cut off on the left."), L("Cut off on the right."),
+        L("three"), L("two"), L("one"),
+    ]
+
+    /// A status shown while the app works ("Working it out…"), in the app's language.
+    private func showStatus(_ english: String) {
+        scannedSummary = L(english)
+        scannedSummaryLang = AppLang.code
+    }
+
+    private func sayNow(_ sentence: String, language: String) {
         isScanning = false
         scannedSummary = sentence
+        scannedSummaryLang = language
         // Spoken without being asked — the whole point is not having to find a
         // button after pointing the camera.
+        viewModel.nextSpeechLanguage = language
         viewModel.speak(text: sentence, voiceIdentifier: selectedVoiceIdentifier) {
             isSpeaking = false
         }
@@ -543,6 +694,7 @@ struct LiveOCRView: View {
 
     /// Let go of the frozen shot and return to the live camera for a new one.
     private func nextShot() {
+        sayGeneration += 1
         viewModel.stopSpeaking()
         isSpeaking = false
         scannedText = ""
@@ -571,7 +723,8 @@ struct LiveOCRView: View {
             let heard = await listener.stopAndTranscribe()
             let q = heard.trimmingCharacters(in: .whitespacesAndNewlines)
             guard frozenPhoto != nil, !q.isEmpty else {
-                await MainActor.run { scannedSummary = "I didn't catch that. Hold the button and ask again." }
+                // Said as well as shown: a blind user can't see the screen.
+                await MainActor.run { sayApp("I didn't catch that. Hold the button and ask again.") }
                 return
             }
             await answer(q)
@@ -591,12 +744,26 @@ struct LiveOCRView: View {
 
     private func answer(_ q: String) async {
         guard let photo = frozenPhoto else { return }
-        await MainActor.run { isAsking = true; scannedSummary = "Thinking…" }
-        let answer = await OnDeviceVisionNarrator.shared.ask(q, about: photo)
+        await MainActor.run { isAsking = true; showStatus("Thinking…") }
+        // Asked in Your language: the model gets it in English.
+        let english = await YourLanguage.toEnglish(q)
+        #if DEBUG
+        if english != q { SpeakLog.note("question[\(YourLanguage.activeCode)>en]", english) }
+        #endif
+        var answer: String?
+        #if DEBUG
+        if let fake = ProcessInfo.processInfo.environment["RTCAM_FAKE_FOLLOWUP"], !fake.isEmpty {
+            answer = fake
+        } else {
+            answer = await OnDeviceVisionNarrator.shared.ask(english, about: photo)
+        }
+        #else
+        answer = await OnDeviceVisionNarrator.shared.ask(english, about: photo)
+        #endif
         await MainActor.run {
             isAsking = false
             if answer != nil { RatePrompt.noteResult() }
-            say(answer ?? "Sorry, I couldn't work that out. Try asking again.")
+            if let answer { say(answer) } else { sayApp("Sorry, I couldn't work that out. Try asking again.") }
         }
     }
 
@@ -611,9 +778,9 @@ struct LiveOCRView: View {
         AimCaption.saveToPhotos(toSave) { saved in
             isSavingPhoto = false
             if saved { canSavePhoto = false }
-            let line = saved ? "Saved to your photos with that description."
-                : "I couldn't save it. Allow adding photos in Settings."
-            viewModel.speak(text: line, voiceIdentifier: selectedVoiceIdentifier) { isSpeaking = false }
+            let line = saved ? L("Saved to your photos with that description.")
+                : L("I couldn't save it. Allow adding photos in the phone's settings.")
+            viewModel.speak(text: line, voiceIdentifier: selectedVoiceIdentifier, language: AppLang.code) { isSpeaking = false }
             isSpeaking = true
         }
     }
@@ -621,9 +788,9 @@ struct LiveOCRView: View {
     // Header text that changes based on state
     private var headerText: String {
         switch ocrMode {
-        case .english: "Detected"
-        case .mail: "Summary"
-        case .spanishToEnglish: viewModel.isTranslated ? "Translation" : "\(viewModel.sourceLanguage.name) Text"
+        case .english: L("Detected")
+        case .mail: L("Summary")
+        case .spanishToEnglish: viewModel.isTranslated ? L("Translation") : L("%@ Text", viewModel.sourceLanguage.nameInSentence)
         }
     }
 
@@ -712,18 +879,14 @@ struct LiveOCRView: View {
                             if buttonDebouncer.canPress("LiveOCRView-1") {
                                 let impactFeedback = UIImpactFeedbackGenerator(style: .light)
                                 impactFeedback.impactOccurred()
-
-                                viewModel.stopSpeaking()
-                                viewModel.stopSession()
-                                viewModel.clearText()
-                                mode = .home
+                                goHome()
                             }
                         }) {
                             HStack(spacing: 6) {
                                 Image(systemName: "chevron.left")
                                     .font(.system(size: 16, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("Back")
+                                Text(L("Back"))
                                     .font(.system(size: 16, weight: .bold))
                                     .foregroundColor(.white)
                             }
@@ -736,21 +899,23 @@ struct LiveOCRView: View {
                             )
                         }
                         .fixedSize()
-                        .accessibilityLabel("Back")
-                        .accessibilityHint("Returns to the home screen")
+                        .accessibilityLabel(L("Back"))
+                        .accessibilityHint(L("Returns to the home screen"))
 
                         Spacer()
 
                         // With several languages the From menu doubles as the mode
                         // indicator; two pills side by side ran under the Dynamic Island.
-                        if ocrMode == .spanishToEnglish, TranslateLanguage.available.count > 1 {
+                        // One Read screen: the pill picks English or a language
+                        // to translate from (Read + Translate merged, 2026-11-03).
+                        if ocrMode != .mail, TranslateLanguage.available.count > 0 {
                             translateFromControl
                         } else {
                         // Mode indicator (right side)
-                        Text(ocrMode == .english ? "English"
-                             : (ocrMode == .mail ? "What's this?"
-                                : (viewModel.sourceLanguage == .spanish ? "Span → Eng"
-                                   : "\(viewModel.sourceLanguage.name) → Eng")))
+                        Text(ocrMode == .mail ? L("What's this?")
+                             : YourLanguageRules.pillLabel(
+                                page: ocrMode == .english ? nil : viewModel.sourceLanguage.code,
+                                target: YourLanguageRules.english))
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
@@ -761,11 +926,11 @@ struct LiveOCRView: View {
                                     .opacity(0.85)
                             )
                             .fixedSize()
-                            .accessibilityLabel("Mode")
+                            .accessibilityLabel(L("Mode"))
                             .accessibilityValue(
-                                ocrMode == .english ? "Reading English text"
-                                : (ocrMode == .mail ? "Summarizing what you point at"
-                                   : "Translating \(viewModel.sourceLanguage.name) to English"))
+                                ocrMode == .english ? L("Reading English text")
+                                : (ocrMode == .mail ? L("Summarizing what you point at")
+                                   : L("Translating %@ to English", viewModel.sourceLanguage.nameInSentence)))
                         }
                     }
                     .padding(.horizontal, max(geometry.safeAreaInsets.leading, geometry.safeAreaInsets.trailing) + 20)
@@ -835,9 +1000,9 @@ struct LiveOCRView: View {
                         .accessibilityValue(displayText)
                         .accessibilityHint(
                             ocrMode == .mail
-                                ? "Double tap to hear all of it"
+                                ? L("Double tap to hear all of it")
                                 : (ocrMode == .spanishToEnglish && viewModel.isTranslated
-                                    ? "Double tap for copy, continue reading or new scan"
+                                    ? L("Double tap for copy, continue reading or new scan")
                                     : "")
                         )
                         .accessibilityAddTraits(
@@ -860,9 +1025,11 @@ struct LiveOCRView: View {
                                     Image(systemName: isListening ? "waveform"
                                           : (isAsking ? "hourglass" : "mic.fill"))
                                         .font(.system(size: 22, weight: .semibold))
-                                    Text(isListening ? "Listening… let go to ask"
-                                         : (isAsking ? "Thinking…" : "Hold to ask about this"))
+                                    Text(isListening ? L("Listening… let go to ask")
+                                         : (isAsking ? L("Thinking…") : L("Hold to ask about this")))
                                         .font(.system(size: 18, weight: .semibold))
+                                        .multilineTextAlignment(.center)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
@@ -878,21 +1045,21 @@ struct LiveOCRView: View {
                                         .onChanged { _ in startAsk() }
                                         .onEnded { _ in finishAsk() }
                                 )
-                                .accessibilityLabel("Ask about this photo")
-                                .accessibilityHint("Hold, speak your question, then let go to hear the answer")
+                                .accessibilityLabel(L("Ask about this photo"))
+                                .accessibilityHint(L("Hold, speak your question, then let go to hear the answer"))
 
                                 // Or type the question.
                                 HStack(spacing: 8) {
-                                    TextField("Or type a question", text: $typedQuestion)
+                                    TextField(L("Or type a question"), text: $typedQuestion)
                                         .textFieldStyle(.roundedBorder)
                                         .submitLabel(.send)
                                         .focused($typingQuestion)
                                         .onSubmit { askTyped() }
-                                        .accessibilityLabel("Or type a question about this photo")
-                                    Button("Ask") { askTyped() }
+                                        .accessibilityLabel(L("Or type a question about this photo"))
+                                    Button(L("Ask")) { askTyped() }
                                         .buttonStyle(.borderedProminent)
                                         .disabled(isAsking || typedQuestion.trimmingCharacters(in: .whitespaces).isEmpty)
-                                        .accessibilityLabel("Ask")
+                                        .accessibilityLabel(L("Ask"))
                                 }
 
                                 if canSavePhoto, !isAsking {
@@ -900,7 +1067,7 @@ struct LiveOCRView: View {
                                         HStack(spacing: 10) {
                                             Image(systemName: isSavingPhoto ? "hourglass" : "square.and.arrow.down")
                                                 .font(.system(size: 22, weight: .semibold))
-                                            Text("Save Photo")
+                                            Text(L("Save Photo"))
                                                 .font(.system(size: 19, weight: .semibold))
                                         }
                                         .foregroundStyle(.white)
@@ -913,14 +1080,14 @@ struct LiveOCRView: View {
                                         )
                                     }
                                     .disabled(isSavingPhoto)
-                                    .accessibilityLabel("Save photo with this description")
+                                    .accessibilityLabel(L("Save photo with this description"))
                                 }
 
                                 Button(action: { nextShot() }) {
                                     HStack(spacing: 10) {
                                         Image(systemName: "camera.viewfinder")
                                             .font(.system(size: 22, weight: .semibold))
-                                        Text("Next shot")
+                                        Text(L("Next shot"))
                                             .font(.system(size: 19, weight: .semibold))
                                     }
                                     .foregroundStyle(.white)
@@ -932,8 +1099,8 @@ struct LiveOCRView: View {
                                             .overlay(Capsule().stroke(Color.white.opacity(0.5), lineWidth: 1.5))
                                     )
                                 }
-                                .accessibilityLabel("Next shot")
-                                .accessibilityHint("Clears this photo and returns to the camera for a new picture")
+                                .accessibilityLabel(L("Next shot"))
+                                .accessibilityHint(L("Clears this photo and returns to the camera for a new picture"))
                             }
                             .padding(.horizontal, 20)
                             .padding(.bottom, 14)
@@ -945,8 +1112,8 @@ struct LiveOCRView: View {
                                     Image(systemName: isScanning ? "hourglass"
                                             : (countdownRemaining != nil ? "timer" : "viewfinder"))
                                         .font(.system(size: 22, weight: .semibold))
-                                    Text(isScanning ? "Looking…"
-                                            : (countdownRemaining.map { "\($0)…" } ?? "What's this?"))
+                                    Text(isScanning ? L("Looking…")
+                                            : (countdownRemaining.map { "\($0)…" } ?? L("What's this?")))
                                         .font(.system(size: 19, weight: .semibold))
                                 }
                                 .foregroundStyle(.white)
@@ -967,10 +1134,10 @@ struct LiveOCRView: View {
                             // was doing that on top of the app speaking "three".
                             // The hint carries the cancel affordance instead —
                             // hints are not re-announced on change.
-                            .accessibilityLabel(isScanning ? "Looking" : "What's this?")
+                            .accessibilityLabel(isScanning ? L("Looking…") : L("What's this?"))
                             .accessibilityHint(countdownRemaining != nil
-                                    ? "Double tap to stop the countdown without taking the picture"
-                                    : "Takes a picture and says what it is: a letter, a bill, a label, or whatever is in front of you")
+                                    ? L("Double tap to stop the countdown without taking the picture")
+                                    : L("Takes a picture and says what it is: a letter, a bill, a label, or whatever is in front of you"))
                         }
                     }
 
@@ -996,8 +1163,8 @@ struct LiveOCRView: View {
                                 )
                                 .contentShape(Circle())
                         }
-                        .accessibilityLabel("Settings")
-                        .accessibilityHint("Opens settings, copy history and tips")
+                        .accessibilityLabel(L("Settings"))
+                        .accessibilityHint(L("Opens settings, copy history and tips"))
 
                         // Torch button: one tap on at full brightness, one tap off.
                         ZStack {
@@ -1018,8 +1185,8 @@ struct LiveOCRView: View {
                                     )
                                     .contentShape(Circle())
                             }
-                            .accessibilityLabel("Flashlight")
-                            .accessibilityValue(viewModel.torchLevel > 0 ? "On" : "Off")
+                            .accessibilityLabel(L("Flashlight"))
+                            .accessibilityValue(viewModel.torchLevel > 0 ? L("On") : L("Off"))
                             .accessibilityAddTraits(.isButton)
                         }
 
@@ -1042,12 +1209,12 @@ struct LiveOCRView: View {
                                 )
                                 .contentShape(Circle())
                         }
-                        .accessibilityLabel(ocrMode == .mail ? "Describe a photo from my library"
-                            : (ocrMode == .spanishToEnglish ? "Translate a photo from my library"
-                               : "Read a photo from my library"))
+                        .accessibilityLabel(ocrMode == .mail ? L("Describe a photo from my library")
+                            : (ocrMode == .spanishToEnglish ? L("Translate a photo from my library")
+                               : L("Read a photo from my library")))
                         .accessibilityHint(ocrMode == .mail
-                            ? "Pick a picture already on this phone and the app says what is in it"
-                            : "Pick a picture already on this phone and the app reads its words out loud")
+                            ? L("Pick a picture already on this phone and the app says what is in it")
+                            : L("Pick a picture already on this phone and the app reads its words out loud"))
 
 
                         // Translate or Copy button
@@ -1113,6 +1280,7 @@ struct LiveOCRView: View {
             #if DEBUG
             startFakeOCRIfAsked()
             #endif
+            sayReadHintIfQuiet()
         }
         .onChange(of: viewModel.recognizedText) { text in
             guard ocrMode != .mail, readMode == .auto else { return }
@@ -1123,7 +1291,7 @@ struct LiveOCRView: View {
             guard let item else { return }
             // Say something immediately: choosing a photo then hearing nothing
             // while it loads reads as the app having died.
-            scannedSummary = "Working it out…"
+            showStatus("Working it out…")
             Task {
                 let data = try? await item.loadTransferable(type: Data.self)
                 await MainActor.run {
@@ -1135,7 +1303,7 @@ struct LiveOCRView: View {
                             readPickedPhoto(image)
                         }
                     } else {
-                        say("That picture couldn't be opened.")
+                        sayApp("That picture couldn't be opened.")
                     }
                 }
             }
@@ -1145,6 +1313,8 @@ struct LiveOCRView: View {
             // view that is already going away.
             cameraPreviewRef?.setTorchLevel(0)
             cancelCountdown()
+            readHintTask?.cancel()
+            readHintTask = nil
             autoReadTask?.cancel()
             autoReadTask = nil
             viewModel.stopSession()
@@ -1164,6 +1334,24 @@ struct LiveOCRView: View {
             }
         }
         .appleSpanishTranslation(viewModel: viewModel, enabled: ocrMode == .spanishToEnglish)
+        // VoiceOver's escape (two-finger Z): the same as the Back button.
+        .accessibilityAction(.escape) {
+            // Settings open: escape only closes Settings (its own handler should get it first;
+            // this makes sure it never leaves the screen instead).
+            if showSettings {
+                withAnimation(.spring(response: 0.3)) { showSettings = false }
+            } else if buttonDebouncer.canPress("LiveOCRView-1") {
+                goHome()
+            }
+        }
+    }
+
+    /// Back, on screen or by VoiceOver's escape.
+    private func goHome() {
+        viewModel.stopSpeaking()
+        viewModel.stopSession()
+        viewModel.clearText()
+        mode = .home
     }
 
     /// Which language the translator reads. A menu for sighted users; for
@@ -1171,14 +1359,29 @@ struct LiveOCRView: View {
     /// pattern as What to look for on the detection screen.
     private var translateFromControl: some View {
         let languages = TranslateLanguage.available
+        // nil = an English page; anything else is the page's language. It is
+        // translated into Your language (English unless set in Settings).
+        let target = yourLanguage.active
+        let choices: [TranslateLanguage?] = [nil] + languages
+        let current: TranslateLanguage? = (ocrMode == .english || viewModel.sourceLanguage == .english)
+            ? nil : viewModel.sourceLanguage
+        // Names in the app's language ("Francés → Español" in a Spanish app).
+        let menuName: (TranslateLanguage?) -> String = { page in
+            let english = YourLanguageRules.name(YourLanguageRules.english)
+            if target == YourLanguageRules.english { return page.map { "\($0.displayName) → \(english)" } ?? english }
+            let from = page?.displayName ?? english
+            let to = YourLanguageRules.name(target)
+            return from == to ? to : "\(from) → \(to)"
+        }
         return Menu {
+            Button(menuName(nil)) { pickReaderLanguage(nil) }
             ForEach(languages, id: \.code) { language in
-                Button(language.name) { viewModel.setSourceLanguage(language) }
+                Button(menuName(language)) { pickReaderLanguage(language) }
             }
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "globe")
-                Text("\(viewModel.sourceLanguage.name) → Eng")
+                Text(YourLanguageRules.pillLabel(page: current?.code, target: target))
                     .lineLimit(1)
             }
             .font(.system(size: 14, weight: .medium))
@@ -1192,17 +1395,33 @@ struct LiveOCRView: View {
             )
             .fixedSize()
         }
-        .accessibilityLabel("Translate from")
-        .accessibilityValue(viewModel.sourceLanguage.name)
-        .accessibilityHint("Swipe up or down to change, or double tap for the list")
+        .accessibilityLabel(L("Language"))
+        .accessibilityValue(YourLanguageRules.pillSpoken(page: current?.code, target: target))
+        .accessibilityHint(L("Swipe up or down to change, or double tap for the list"))
         .accessibilityAdjustableAction { direction in
-            let i = languages.firstIndex(of: viewModel.sourceLanguage) ?? 0
+            let i = choices.firstIndex(of: current) ?? 0
             switch direction {
-            case .increment: viewModel.setSourceLanguage(languages[min(i + 1, languages.count - 1)])
-            case .decrement: viewModel.setSourceLanguage(languages[max(i - 1, 0)])
+            case .increment: pickReaderLanguage(choices[min(i + 1, choices.count - 1)])
+            case .decrement: pickReaderLanguage(choices[max(i - 1, 0)])
             @unknown default: break
             }
         }
+    }
+
+    /// English reads as it is; another language turns the same screen into the
+    /// translator. Remembered, so Read opens the way it was left.
+    private func pickReaderLanguage(_ language: TranslateLanguage?) {
+        // Your language isn't English: an English page is translated too.
+        let page = language ?? (yourLanguage.active != YourLanguageRules.english ? TranslateLanguage.english : nil)
+        if let page { viewModel.setSourceLanguage(page) }
+        let wantsEnglish = page == nil
+        UserDefaults.standard.set(wantsEnglish ? "english" : "translate", forKey: ReaderLanguage.key)
+        guard wantsEnglish != (ocrMode == .english) else { return }
+        UICue.readerSwitchedByPill = true
+        viewModel.stopSpeaking()
+        viewModel.stopSession()
+        viewModel.clearText()
+        mode = wantsEnglish ? .ocrEnglish : .ocrSpanish
     }
 
     // Helper views to break up complex expressions
@@ -1236,9 +1455,11 @@ struct LiveOCRView: View {
                 }
                 .disabled(isTranslating)
                 .opacity(isTranslating ? 0.6 : 1)
-                .accessibilityLabel("Translate")
-                .accessibilityHint("Translates the \(viewModel.sourceLanguage.name) text on screen into English")
-                .accessibilityValue(isTranslating ? "Translating" : "")
+                .accessibilityLabel(L("Translate"))
+                .accessibilityHint(L("Translates the %@ text on screen into %@",
+                                     viewModel.sourceLanguage.nameInSentence,
+                                     YourLanguageRules.nameInSentence(yourLanguage.active)))
+                .accessibilityValue(isTranslating ? L("Translating") : "")
             } else {
                 Button(action: {
                     if buttonDebouncer.canPress("LiveOCRView-7") {
@@ -1285,11 +1506,11 @@ struct LiveOCRView: View {
                         )
                         .contentShape(Circle())
                 }
-                .accessibilityLabel(ocrMode == .mail ? "Copy summary" : "Copy text")
+                .accessibilityLabel(ocrMode == .mail ? L("Copy summary") : L("Copy text"))
                 .accessibilityHint(
                     ocrMode == .mail
-                        ? "Copies the summary and the full page to the clipboard"
-                        : "Copies the text on screen to the clipboard")
+                        ? L("Copies the summary and the full page to the clipboard")
+                        : L("Copies the text on screen to the clipboard"))
             }
         }
     }
@@ -1325,7 +1546,11 @@ struct LiveOCRView: View {
                         isSpeaking = true
                         if !textToSpeak.isEmpty { RatePrompt.noteResult() }
                         if ocrMode != .mail { autoGate.markSpoken(viewModel.recognizedText) }
-                        viewModel.speak(text: textToSpeak, voiceIdentifier: selectedVoiceIdentifier) {
+                        // What's this?: the summary is the answer (its own language) or the
+                        // app's prompt (the app's language). The reader: content as before.
+                        let lang: String? = ocrMode != .mail ? nil
+                            : (scannedSummary.isEmpty ? AppLang.code : scannedSummaryLang)
+                        viewModel.speak(text: textToSpeak, voiceIdentifier: selectedVoiceIdentifier, language: lang) {
                             isSpeaking = false
                         }
                     }
@@ -1349,12 +1574,12 @@ struct LiveOCRView: View {
         }
         .scaleEffect(isSpeaking ? 1.1 : 1.0)
         .animation(.easeInOut(duration: 0.2), value: isSpeaking)
-        .accessibilityLabel(isSpeaking ? "Stop reading"
-            : (ocrMode == .mail ? "Say the summary again" : "Read text aloud"))
-        .accessibilityHint(isSpeaking ? "Stops speaking the text"
-            : (ocrMode == .mail ? "Repeats the summary out loud"
-               : "Speaks the text the camera has found"))
-        .accessibilityValue(isSpeaking ? "Speaking" : "Not speaking")
+        .accessibilityLabel(isSpeaking ? L("Stop reading")
+            : (ocrMode == .mail ? L("Say the summary again") : L("Read text aloud")))
+        .accessibilityHint(isSpeaking ? L("Stops speaking the text")
+            : (ocrMode == .mail ? L("Repeats the summary out loud")
+               : L("Speaks the text the camera has found")))
+        .accessibilityValue(isSpeaking ? L("Speaking") : L("Not speaking"))
     }
 }
 
@@ -1384,9 +1609,9 @@ extension LiveOCRView {
                 .contentShape(Rectangle())
         }
         .accessibilityIdentifier("readModeButton")
-        .accessibilityLabel("Read mode")
+        .accessibilityLabel(L("Read mode"))
         .accessibilityValue(readMode.title)
-        .accessibilityHint("Double tap to switch between Tap to read, Auto read and Mute")
+        .accessibilityHint(L("Double tap to switch between Tap to read, Auto read and Mute"))
     }
 
     private func cycleReadMode() {
@@ -1400,7 +1625,7 @@ extension LiveOCRView {
         autoGate.reset()
         if next == .auto { autoGate.observe(viewModel.recognizedText, at: Date()) }
         isSpeaking = true
-        viewModel.speak(text: next.title, voiceIdentifier: selectedVoiceIdentifier) {
+        viewModel.speak(text: next.title, voiceIdentifier: selectedVoiceIdentifier, language: AppLang.code) {
             isSpeaking = false
             if readMode == .auto { scheduleAutoRead() }
         }
@@ -1510,10 +1735,12 @@ private struct AppleSpanishTranslationModifier: ViewModifier {
             .onChange(of: viewModel.appleTranslationRequest) { _, request in
                 guard request != nil else { return }
                 let source = Locale.Language(identifier: viewModel.sourceLanguage.code)
-                if configuration == nil || configuration?.source != source {
+                // Into Your language when it is on the phone, else English (2026-11-04).
+                let target = Locale.Language(identifier: viewModel.translationTarget)
+                if configuration == nil || configuration?.source != source || configuration?.target != target {
                     configuration = TranslationSession.Configuration(
                         source: source,
-                        target: Locale.Language(identifier: "en")
+                        target: target
                     )
                 } else {
                     // Same config object → invalidate to re-fire the task.
@@ -1523,10 +1750,11 @@ private struct AppleSpanishTranslationModifier: ViewModifier {
             .translationTask(configuration) { session in
                 guard let text = viewModel.appleTranslationRequest else { return }
                 let language = viewModel.sourceLanguage
+                let targetCode = viewModel.translationTarget
                 let isSpanish = language == .spanish
                 let status = await LanguageAvailability().status(
                     from: Locale.Language(identifier: language.code),
-                    to: Locale.Language(identifier: "en"))
+                    to: Locale.Language(identifier: targetCode))
                 if isSpanish, status == .unsupported {
                     viewModel.completeAppleTranslation(nil) // dictionary
                     return
@@ -1535,12 +1763,13 @@ private struct AppleSpanishTranslationModifier: ViewModifier {
                     if status == .supported {
                         // First use of a language: say why Apple's download sheet is
                         // about to appear. After this it is offline for good.
-                        let line = TranslateLanguage.downloadLine(language.name)
-                        UIAccessibility.post(notification: .announcement, argument: line)
+                        let line = TranslateLanguage.downloadLine(language)
+                        UIAccessibility.post(notification: .announcement,
+                                             argument: SpeechManager.voiceOverLine(line, lang: AppLang.code))
                         try await session.prepareTranslation()
                     }
                     let english: String
-                    if isSpanish {
+                    if isSpanish, targetCode == "en" {
                         // Whole idioms first ("No hay mal que por bien no venga" →
                         // "Every cloud has a silver lining"), the rest through Apple.
                         english = try await SpanishIdiomPrepass.translate(text) {
@@ -1556,8 +1785,8 @@ private struct AppleSpanishTranslationModifier: ViewModifier {
                     if isSpanish, status != .installed { LiveOCRViewModel.spanishDownloadDeclined = true }
                     viewModel.completeAppleTranslation(nil, failure: status == .installed ? nil
                         : (status == .unsupported
-                            ? "Apple's translator can't do \(language.name) on this device."
-                            : "\(language.name) needs a one-time download from Apple. Connect to the internet once, then it works offline."))
+                            ? L("Apple's translator can't do %@ on this device.", language.nameInSentence)
+                            : L("%@ needs a one-time download from Apple. Connect to the internet once, then it works offline.", language.nameInSentence)))
                 }
             }
     }
@@ -1579,13 +1808,15 @@ private struct AppleSpanishTranslationModifier: ViewModifier {
 final class SpeechRecognizer: ObservableObject {
     @Published private(set) var isRunning = false
 
-    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    /// Your language when the phone can listen to it offline, else English.
+    private var recognizer: SFSpeechRecognizer?
     private let engine = AVAudioEngine()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var transcript = ""
 
     func start() async {
+        recognizer = YourLanguageVoice.recognizer()
         guard await Self.authorize(), let recognizer, recognizer.isAvailable else { return }
         transcript = ""
         let req = SFSpeechAudioBufferRecognitionRequest()

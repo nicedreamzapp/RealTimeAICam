@@ -105,6 +105,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.stringResource
+import com.mattmacosko.realtimeaicam.AppLang
+import com.mattmacosko.realtimeaicam.R
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -119,7 +122,11 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.mattmacosko.realtimeaicam.camera.SpeechAnnouncer
+import com.mattmacosko.realtimeaicam.narrator.AnswerText
+import com.mattmacosko.realtimeaicam.narrator.ModelDownloader
+import com.mattmacosko.realtimeaicam.narrator.ModelPicker
 import com.mattmacosko.realtimeaicam.narrator.NarratorEngine
+import com.mattmacosko.realtimeaicam.narrator.PhotoKind
 import com.mattmacosko.realtimeaicam.narrator.NarratorPrompt
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -167,7 +174,13 @@ fun WhatsThisScreen(
         // I'm taking and what I'm seeing on the screen are totally different."
         // Same fix as iOS CameraPreview.swift. Detection keeps FILL_CENTER on
         // purpose — DetectionOverlay maps its boxes with that assumption.
-        PreviewView(context).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
+        PreviewView(context).apply {
+            scaleType = PreviewView.ScaleType.FIT_CENTER
+            // Screen stays awake while this camera view is on screen (AppleVis user LaBoheme,
+            // 2026-11-07: auto-lock locked the phone mid-task). Android clears it on its own
+            // when the view leaves the screen or the app goes to the background.
+            keepScreenOn = true
+        }
     }
     val debouncer = rememberDebouncer(500)
 
@@ -178,6 +191,8 @@ fun WhatsThisScreen(
     var ready by remember { mutableStateOf(false) }
     var modelMissing by remember { mutableStateOf(false) }
     var summary by remember { mutableStateOf("") }
+    /** The language [summary] is in: Your language once an answer was translated into it. */
+    var summaryLang by remember { mutableStateOf("en") }
     var isScanning by remember { mutableStateOf(false) }
     var frozenPhoto by remember { mutableStateOf<Bitmap?>(null) }
     var isListening by remember { mutableStateOf(false) }
@@ -201,10 +216,28 @@ fun WhatsThisScreen(
     var countdownJob by remember { mutableStateOf<Job?>(null) }
     val haptics = LocalHapticFeedback.current
 
+    /**
+     * One place where an app line (status, error, hint) is shown and said: already in the app's
+     * language (AppLang.str), said in a voice for it, and tagged with that language so "hear it
+     * again" never reads a Spanish line in an English voice. Model answers go through [sayAnswer].
+     */
+    fun say(sentence: String) {
+        isScanning = false
+        summary = sentence
+        summaryLang = AppLang.code()
+        speaker.speak(sentence)
+    }
+
+    /** An app line shown on the card only (progress: "Thinking…"), tagged with the app's language. */
+    fun show(line: String) {
+        summary = line
+        summaryLang = AppLang.code()
+    }
+
     val micPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (!granted) summary = "Microphone access is needed to ask a question. Allow it in Settings."
+        if (!granted) say(AppLang.str(R.string.f_wt_mic_needed))
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -229,14 +262,28 @@ fun WhatsThisScreen(
         val ok = withContext(Dispatchers.IO) { engine.ensureLoaded() }
         ready = ok
         modelMissing = !ok
-        if (!ok) summary = MODEL_MISSING
+        if (!ok) show(AppLang.str(R.string.f_wt_model_missing))
     }
 
-    /** One place where a sentence becomes speech, so no path can drift. */
-    fun say(sentence: String) {
+    /**
+     * An answer from the model (English): into Your language first when that is on (about a
+     * second), then shown and read aloud. Read to the end, it is a success for the rating card.
+     */
+    suspend fun sayAnswer(answer: String, hitTokenLimit: Boolean = false) {
+        // Never read out half a sentence: an answer the model was cut off in ends at its last
+        // full sentence; a finished one is read whole.
+        val english = AnswerText.completeSentences(answer, hitTokenLimit)
+        val lang = speaker.outputLanguage()
+        val (text, used) = withContext(Dispatchers.IO) {
+            com.mattmacosko.realtimeaicam.translation.AnswerLanguage.forPerson(english, lang) { t, from, to ->
+                com.mattmacosko.realtimeaicam.translation.YourLanguage.translateLinesBlocking(t, from, to)
+            }
+        }
+        if (used != "en") Log.i(TAG, "answer en>$used: $text")
         isScanning = false
-        summary = sentence
-        speaker.speak(sentence)
+        summary = text
+        summaryLang = used
+        speaker.speakIn(text, used, result = true)
     }
 
     /** The primary action: snap now, freeze the frame, let the model look. */
@@ -244,21 +291,25 @@ fun WhatsThisScreen(
         if (isScanning || !ready) return
         isScanning = true
         speaker.stop()
-        summary = "Working it out…"
+        show(AppLang.str(R.string.f_wt_working))
         scope.launch {
             val raw = File(context.cacheDir, "whats-this-raw.jpg")
             val shot = File(context.cacheDir, "whats-this.jpg")
-            if (!camera.capture(raw)) {
-                isScanning = false
-                summary = "The camera couldn't take the picture. Try again."
+            // Test builds only: `-e readTestImage <file>` (in files/ or the external files folder)
+            // is the picture instead of the camera, so a timing can be proved on a real phone.
+            val testShot = testImageFile(context)
+            val captured = if (testShot != null) {
+                withContext(Dispatchers.IO) { runCatching { testShot.copyTo(raw, overwrite = true) }.isSuccess }
+            } else camera.capture(raw)
+            if (!captured) {
+                say(AppLang.str(R.string.f_wt_camera_failed))
                 return@launch
             }
             // Hold this exact frame on screen — it's what the model is looking
             // at. Upright and no longer than 1024 px, exactly like the iPhone.
             val bitmap = withContext(Dispatchers.IO) { prepareShot(raw, shot) }
             if (bitmap == null) {
-                isScanning = false
-                summary = "The camera couldn't take the picture. Try again."
+                say(AppLang.str(R.string.f_wt_camera_failed))
                 return@launch
             }
             frozenPhoto = bitmap
@@ -280,17 +331,20 @@ fun WhatsThisScreen(
                 val started = System.currentTimeMillis()
                 val isPage = question == NarratorPrompt.PAGE_QUESTION
                 val said = withContext(Dispatchers.IO) {
+                    // 1.24: the level for this photo (Settings > Models).
+                    engine.select(ModelPicker.level(context, if (isPage) PhotoKind.PAGE else PhotoKind.SCENE))
                     val forModel = sizedForModel(context, shot, isPage)
                     askPhoto = forModel
                     describeNeverRefusing(context, forModel, question, isPage, engine)
                 }
-                Log.i(TAG, "answer in ${System.currentTimeMillis() - started} ms: $said")
+                Log.i(TAG, "answer in ${System.currentTimeMillis() - started} ms " +
+                    "(level ${engine.loadedLevel?.key}, ${if (isPage) "page" else "scene"}, ${askPhoto?.let { imageSize(it) }}): $said")
                 // No "get closer or add light" fallback: the person holding the
                 // camera cannot see where it is pointing, so that is not advice
                 // they can act on.
                 description = said.trim()
-                if (said.isNotBlank()) com.mattmacosko.realtimeaicam.RatePrompt.noteResult(context)
-                say(said.ifBlank { "It's hard to see clearly, and I couldn't make out enough to say." })
+                if (said.isNotBlank()) sayAnswer(said)
+                else say(AppLang.str(R.string.f_wt_hard_to_see))
             } finally {
                 camera.resume(lifecycleOwner, previewView)
             }
@@ -307,8 +361,8 @@ fun WhatsThisScreen(
     /** Wait for the narrator model if the person tapped before it finished loading. */
     suspend fun awaitNarrator() {
         if (ready || modelMissing) return
-        summary = "One moment…"
-        speaker.speak("One moment")
+        show(AppLang.str(R.string.f_wt_one_moment_shown))
+        speaker.speak(AppLang.str(R.string.f_wt_one_moment))
         while (!ready && !modelMissing) delay(100)
         summary = ""
     }
@@ -329,7 +383,13 @@ fun WhatsThisScreen(
         countdownRemaining = 3
         countdownJob = scope.launch {
             speaker.prepareToSpeak()
-            for ((number, word) in listOf(3 to "three", 2 to "two", 1 to "one")) {
+            // The count is an app line: in the app's language, in a voice for it ("tres, dos, uno").
+            val words = listOf(
+                3 to AppLang.str(R.string.f_count_three),
+                2 to AppLang.str(R.string.f_count_two),
+                1 to AppLang.str(R.string.f_count_one),
+            )
+            for ((number, word) in words) {
                 countdownRemaining = number
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                 // The app says the count in its own voice rather than leaving it
@@ -364,17 +424,26 @@ fun WhatsThisScreen(
         if (question.isBlank() || frozenPhoto == null || !photo.isFile || isAsking) return
         scope.launch {
             isAsking = true
-            summary = "Thinking…"
+            show(AppLang.str(R.string.f_wt_thinking_shown))
+            var cutOff = false
             val answer = withContext(Dispatchers.IO) {
+                // Your language: the question goes to the model in English.
+                val lang = speaker.outputLanguage()
+                val english = com.mattmacosko.realtimeaicam.translation.AnswerLanguage.questionForModel(question, lang) { t, from, to ->
+                    com.mattmacosko.realtimeaicam.translation.YourLanguage.translateBlocking(t, from, to)
+                }
+                if (lang != "en") Log.i(TAG, "question [$lang] \"$question\" -> \"$english\"")
                 // "I can't tell for sure, but I can see..." is the trained honest
                 // answer, so no refusal retry. Only advice a blind person cannot
                 // act on ("move closer, turn on a light") is cut.
-                val said = engine.describe(photo, question, NarratorPrompt.ASK)
+                val reply = engine.describeAnswer(photo, english, NarratorPrompt.ASK)
+                val said = reply.text
+                cutOff = reply.hitTokenLimit
                 if (tellsThemToRetake(said)) withoutRetakeAdvice(said) else said
             }
             isAsking = false
-            if (answer.isNotBlank()) com.mattmacosko.realtimeaicam.RatePrompt.noteResult(context)
-            say(answer.ifBlank { "Sorry, I couldn't work that out. Try asking again." })
+            if (answer.isNotBlank()) sayAnswer(answer, cutOff)
+            else say(AppLang.str(R.string.f_wt_sorry_ask))
         }
     }
 
@@ -389,9 +458,9 @@ fun WhatsThisScreen(
             if (uri != null) {
                 saved = true
                 speaker.stop()
-                speaker.speak("Saved to your photos with that description.")
+                speaker.speak(AppLang.str(R.string.f_wt_saved))
             } else {
-                speaker.speak("Sorry, the photo could not be saved.")
+                speaker.speak(AppLang.str(R.string.f_wt_save_failed))
             }
         }
     }
@@ -406,11 +475,12 @@ fun WhatsThisScreen(
             return
         }
         if (!listener.available) {
-            summary = "Voice questions aren't available on this phone."
+            say(AppLang.str(R.string.f_wt_no_voice_questions))
             return
         }
         speaker.stop()
         isListening = true
+        listener.language = speaker.outputLanguage()
         listener.start()
     }
 
@@ -422,7 +492,7 @@ fun WhatsThisScreen(
             val heard = listener.stopAndTranscribe().trim()
             val photo = File(context.cacheDir, "whats-this.jpg")
             if (heard.isEmpty() || frozenPhoto == null || !photo.isFile) {
-                summary = "I didn't catch that. Hold the button and ask again."
+                say(AppLang.str(R.string.f_wt_didnt_catch))
                 return@launch
             }
             askAbout(heard)
@@ -481,14 +551,15 @@ fun WhatsThisScreen(
         Row(
             Modifier
                 .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .liveSafePadding(horizontal = true)
                 .padding(top = 40.dp, start = 20.dp, end = 20.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.Top,
         ) {
             BackPill(onBack)
+            val modeDesc = stringResource(R.string.f_wt_mode_desc)
             Text(
-                "What's this?",
+                stringResource(R.string.f_whats_this),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
                 color = Color.White,
@@ -496,9 +567,20 @@ fun WhatsThisScreen(
                     .clip(RoundedCornerShape(20.dp))
                     .background(IosColors.Material.copy(alpha = 0.85f), RoundedCornerShape(20.dp))
                     .padding(horizontal = 12.dp, vertical = 10.dp)
-                    .semantics { contentDescription = "Mode, summarizing what you point at" },
+                    .semantics { contentDescription = modeDesc },
             )
         }
+
+        // Can't be heard? Say why, under the top bar (2026-11-04). Drawn AFTER the frozen
+        // photo: drawn before it, the held shot covered the banner the whole time the model
+        // was "Looking…", while the volume was still 0.
+        SpeechProblemBanner(
+            speaker,
+            Modifier
+                .align(Alignment.TopCenter)
+                .liveSafePadding(horizontal = true, top = true)
+                .padding(top = 90.dp, start = 20.dp, end = 20.dp),
+        )
 
         // Zoom pill
         AnimatedVisibility(
@@ -524,7 +606,7 @@ fun WhatsThisScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .navigationBarsPadding()
+                .liveSafePadding(horizontal = true, bottom = true, navOnly = true)
                 .padding(bottom = 108.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -534,6 +616,7 @@ fun WhatsThisScreen(
                 exit = slideOutVertically(tween(200)) { it / 2 } + fadeOut(tween(200)),
                 modifier = Modifier.padding(horizontal = 20.dp),
             ) {
+                val summaryLabel = stringResource(R.string.f_wt_summary_label, summary)
                 Column(
                     Modifier
                         .fillMaxWidth()
@@ -543,14 +626,14 @@ fun WhatsThisScreen(
                             enabled = !isScanning && !isAsking && summary.isNotEmpty(),
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                            onClickLabel = "Hear it again",
+                            onClickLabel = stringResource(R.string.f_wt_hear_again),
                         ) {
                             speaker.stop()
-                            speaker.speak(summary)
+                            speaker.speakIn(summary, summaryLang)
                         }
                         .padding(16.dp)
                         .semantics(mergeDescendants = true) {
-                            contentDescription = "Summary. $summary"
+                            contentDescription = summaryLabel
                         },
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -560,7 +643,7 @@ fun WhatsThisScreen(
                     ) {
                         Box(Modifier.size(8.dp).background(IosColors.Blue, CircleShape))
                         Text(
-                            "Summary",
+                            stringResource(R.string.f_wt_summary),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                             color = Color.White.copy(alpha = 0.9f),
@@ -592,6 +675,18 @@ fun WhatsThisScreen(
             // aim and press. Once a shot is frozen it becomes Hold to ask +
             // Next shot, to let go and aim again.
             if (frozenPhoto != null && !isScanning) {
+                val askLabel = stringResource(R.string.f_wt_ask_photo)
+                val askState = stringResource(
+                    when {
+                        isListening -> R.string.f_wt_listening
+                        isAsking -> R.string.f_wt_thinking
+                        else -> R.string.f_wt_hold_hint
+                    }
+                )
+                val typeDesc = stringResource(R.string.f_wt_type_q_desc)
+                val askShort = stringResource(R.string.f_wt_ask)
+                val saveDesc = stringResource(if (saved) R.string.f_wt_photo_saved else R.string.f_wt_save_desc)
+                val nextShot = stringResource(R.string.f_wt_next_shot)
                 Column(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 0.dp).padding(bottom = 14.dp),
@@ -618,12 +713,8 @@ fun WhatsThisScreen(
                             }
                             .padding(vertical = 16.dp)
                             .semantics(mergeDescendants = true) {
-                                contentDescription = "Ask about this photo"
-                                stateDescription = when {
-                                    isListening -> "Listening"
-                                    isAsking -> "Thinking"
-                                    else -> "Hold, speak your question, then let go to hear the answer"
-                                }
+                                contentDescription = askLabel
+                                stateDescription = askState
                             },
                     ) {
                         Icon(
@@ -635,11 +726,13 @@ fun WhatsThisScreen(
                             null, tint = Color.White, modifier = Modifier.size(22.dp),
                         )
                         Text(
-                            when {
-                                isListening -> "Listening… let go to ask"
-                                isAsking -> "Thinking…"
-                                else -> "Hold to ask about this"
-                            },
+                            stringResource(
+                                when {
+                                    isListening -> R.string.f_wt_listening_let_go
+                                    isAsking -> R.string.f_wt_thinking_shown
+                                    else -> R.string.f_wt_hold_to_ask
+                                }
+                            ),
                             color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
                         )
                     }
@@ -654,7 +747,7 @@ fun WhatsThisScreen(
                         androidx.compose.material3.OutlinedTextField(
                             value = typedQuestion,
                             onValueChange = { typedQuestion = it },
-                            placeholder = { Text("Type a question", color = Color.White.copy(alpha = 0.6f)) },
+                            placeholder = { Text(stringResource(R.string.f_wt_type_q), color = Color.White.copy(alpha = 0.6f)) },
                             singleLine = true,
                             enabled = !isAsking && !isListening,
                             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
@@ -667,7 +760,7 @@ fun WhatsThisScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
-                                .semantics { contentDescription = "Type a question about this photo" },
+                                .semantics { contentDescription = typeDesc },
                         )
                         Box(
                             contentAlignment = Alignment.Center,
@@ -678,12 +771,12 @@ fun WhatsThisScreen(
                                 .clickable(
                                     enabled = typedQuestion.isNotBlank() && !isAsking,
                                     role = Role.Button,
-                                    onClickLabel = "Ask the typed question",
+                                    onClickLabel = stringResource(R.string.f_wt_ask_typed),
                                 ) { askAbout(typedQuestion.trim()); typedQuestion = "" }
                                 .padding(horizontal = 20.dp, vertical = 16.dp)
-                                .clearAndSetSemantics { contentDescription = "Ask" },
+                                .clearAndSetSemantics { contentDescription = askShort },
                         ) {
-                            Text("Ask", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                            Text(askShort, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                     Row(
@@ -699,15 +792,15 @@ fun WhatsThisScreen(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                                 role = Role.Button,
-                                onClickLabel = "Save this picture to your photos with its description",
+                                onClickLabel = stringResource(R.string.f_wt_save_click),
                             ) { if (debouncer.tryFire()) savePhoto() }
                             .padding(vertical = 16.dp)
                             .clearAndSetSemantics {
-                                contentDescription = if (saved) "Photo saved" else "Save photo with this description"
+                                contentDescription = saveDesc
                             },
                     ) {
                         Icon(Icons.Default.Download, null, tint = Color.White, modifier = Modifier.size(22.dp))
-                        Text(if (saved) "Saved" else "Save Photo", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(if (saved) R.string.f_wt_saved_short else R.string.f_wt_save_photo), color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
                     }
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
@@ -721,13 +814,13 @@ fun WhatsThisScreen(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                                 role = Role.Button,
-                                onClickLabel = "Clear this photo and return to the camera for a new picture",
+                                onClickLabel = stringResource(R.string.f_wt_next_click),
                             ) { if (debouncer.tryFire()) nextShot() }
                             .padding(vertical = 16.dp)
-                            .semantics(mergeDescendants = true) { contentDescription = "Next shot" },
+                            .semantics(mergeDescendants = true) { contentDescription = nextShot },
                     ) {
                         Icon(Icons.Default.CameraAlt, null, tint = Color.White, modifier = Modifier.size(22.dp))
-                        Text("Next shot", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                        Text(nextShot, color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             } else {
@@ -735,6 +828,14 @@ fun WhatsThisScreen(
                 // load, and the shot waits for it. Before, a tap in the first few seconds
                 // after opening the screen did nothing at all (found 2026-09-28).
                 val enabled = !isScanning && !modelMissing
+                val shutterLabel = stringResource(
+                    when {
+                        isScanning -> R.string.f_wt_looking
+                        countdownRemaining != null -> R.string.f_wt_cancel_countdown
+                        !ready && !modelMissing -> R.string.f_wt_getting_ready
+                        else -> R.string.f_whats_this
+                    }
+                )
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically,
@@ -750,20 +851,13 @@ fun WhatsThisScreen(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                             role = Role.Button,
-                            onClickLabel = if (countdownRemaining != null) {
-                                "Stop the countdown without taking the picture"
-                            } else {
-                                "Take a picture and say what it is: a letter, a bill, a label, or whatever is in front of you"
-                            },
+                            onClickLabel = stringResource(
+                                if (countdownRemaining != null) R.string.f_wt_stop_countdown else R.string.f_wt_take_click
+                            ),
                         ) { if (countdownRemaining == null) startCapture() else cancelCountdown() }
                         .padding(vertical = 16.dp)
                         .semantics(mergeDescendants = true) {
-                            contentDescription = when {
-                                isScanning -> "Looking"
-                                countdownRemaining != null -> "Cancel countdown"
-                                !ready && !modelMissing -> "Getting ready"
-                                else -> "What's this?"
-                            }
+                            contentDescription = shutterLabel
                         },
                 ) {
                     Icon(
@@ -772,10 +866,10 @@ fun WhatsThisScreen(
                     )
                     Text(
                         when {
-                            isScanning -> "Looking…"
+                            isScanning -> stringResource(R.string.f_wt_looking_shown)
                             countdownRemaining != null -> "${countdownRemaining}…"
-                            !ready && !modelMissing -> "Getting ready…"
-                            else -> "What's this?"
+                            !ready && !modelMissing -> stringResource(R.string.f_wt_getting_ready_shown)
+                            else -> stringResource(R.string.f_whats_this)
                         },
                         color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
                     )
@@ -790,13 +884,13 @@ fun WhatsThisScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .navigationBarsPadding()
+                .liveSafePadding(horizontal = true, bottom = true, navOnly = true)
                 .padding(bottom = 32.dp, start = 20.dp, end = 20.dp),
         ) {
             // 1. Settings
             CircleControlButton(
-                label = "Settings",
-                clickLabel = "Open settings, copy history and tips",
+                label = stringResource(R.string.f_settings),
+                clickLabel = stringResource(R.string.f_wt_settings_click),
                 onClick = { showSettings = true },
             ) {
                 Icon(Icons.Default.Settings, null, tint = Color.White, modifier = Modifier.size(22.dp))
@@ -807,9 +901,9 @@ fun WhatsThisScreen(
             // exact moment you cannot see, and nobody wants a dim flashlight.
             CircleControlButton(
                 ringColor = if (torchOn) IosColors.Yellow.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.2f),
-                label = "Flashlight",
-                stateLabel = if (torchOn) "On" else "Off",
-                clickLabel = if (torchOn) "Turn the flashlight off" else "Turn the flashlight on",
+                label = stringResource(R.string.f_flashlight),
+                stateLabel = stringResource(if (torchOn) R.string.f_torch_on_state else R.string.f_torch_off_state),
+                clickLabel = stringResource(if (torchOn) R.string.f_torch_turn_off else R.string.f_torch_turn_on),
                 onClick = { camera.setTorch(!torchOn) },
             ) {
                 Icon(
@@ -826,8 +920,8 @@ fun WhatsThisScreen(
             // rear lens to switch to.
             // 4. Copy the summary
             CircleControlButton(
-                label = "Copy summary",
-                clickLabel = "Copy the summary to the clipboard",
+                label = stringResource(R.string.f_wt_copy_summary),
+                clickLabel = stringResource(R.string.f_wt_copy_summary_click),
                 onClick = { if (summary.isNotBlank() && !isScanning) copySummary(context, summary) },
             ) {
                 Icon(Icons.Default.ContentCopy, null, tint = Color.White, modifier = Modifier.size(22.dp))
@@ -835,21 +929,21 @@ fun WhatsThisScreen(
             // 5. Speak — green ONLY while audio is actually playing
             CircleControlButton(
                 fillColor = if (isSpeaking) IosColors.Green.copy(alpha = 0.30f) else Color.Black.copy(alpha = 0.32f),
-                label = if (isSpeaking) "Stop reading" else "Say the summary again",
-                stateLabel = if (isSpeaking) "Speaking" else "Not speaking",
-                clickLabel = if (isSpeaking) "Stop speaking" else "Repeat the summary out loud",
+                label = stringResource(if (isSpeaking) R.string.f_stop_reading else R.string.f_wt_say_again),
+                stateLabel = stringResource(if (isSpeaking) R.string.f_speaking else R.string.f_not_speaking),
+                clickLabel = stringResource(if (isSpeaking) R.string.f_stop_speaking else R.string.f_wt_repeat_click),
                 onClick = {
                     if (!debouncer.tryFire()) return@CircleControlButton
                     if (isSpeaking) speaker.stop()
-                    else if (summary.isNotBlank() && !isScanning && !isAsking) speaker.speak(summary)
+                    else if (summary.isNotBlank() && !isScanning && !isAsking) speaker.speakIn(summary, summaryLang)
                 },
             ) {
                 Icon(Icons.Default.RecordVoiceOver, null, tint = Color.White, modifier = Modifier.size(22.dp))
             }
             // 6. Reset
             CircleControlButton(
-                label = "Clear and stop",
-                clickLabel = "Clear the summary and stop speaking",
+                label = stringResource(R.string.f_clear_stop),
+                clickLabel = stringResource(R.string.f_wt_clear_click),
                 onClick = {
                     speaker.stop()
                     if (!isScanning && !isAsking) summary = ""
@@ -872,9 +966,25 @@ private const val TAG = "WhatsThis"
  * Matt's 20-photo test, 2026-10-29): a page at 1024 px on the long side so small
  * print stays readable, a scene at 768. Same as the iPhone.
  */
+/** Test builds only: the picture named by `-e readTestImage`, or null (always null in release). */
+private fun testImageFile(context: Context): File? {
+    if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return null
+    var c: Context? = context
+    while (c is android.content.ContextWrapper && c !is android.app.Activity) c = c.baseContext
+    val name = (c as? android.app.Activity)?.intent?.getStringExtra("readTestImage")?.takeIf { it.isNotBlank() } ?: return null
+    return listOfNotNull(File(context.filesDir, name), context.getExternalFilesDir(null)?.let { File(it, name) })
+        .firstOrNull { it.isFile }
+}
+
+/** "768x576" for the log. */
+private fun imageSize(f: File): String {
+    val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(f.path, o)
+    return "${o.outWidth}x${o.outHeight}"
+}
+
 internal const val PAGE_LONG_SIDE = 1024
 internal const val SCENE_LONG_SIDE = 768
-private const val MODEL_MISSING = "The vision model is not installed on this phone yet."
 
 private fun copySummary(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -919,24 +1029,99 @@ internal fun describeNeverRefusing(
     isPage: Boolean,
     engine: NarratorEngine,
 ): String {
-    var said = engine.describe(shot, question)
-    if (!looksLikeRefusal(said)) return said
-
-    val brighter = brightenedCopy(context, shot, "whats-this-bright.jpg", 1.8f) ?: shot
-    said = engine.describe(brighter, NarratorPrompt.forcedDescribe(isPage))
-    if (!looksLikeRefusal(said)) return said
-
-    val brightest = brightenedCopy(context, shot, "whats-this-brightest.jpg", 2.4f) ?: brighter
-    said = engine.describe(brightest, NarratorPrompt.PLAIN_DESCRIBE, NarratorPrompt.DESCRIBE_ONLY)
-    if (!looksLikeRefusal(said)) return said
-
-    val listed = engine.describe(brightest, NarratorPrompt.LIST_THINGS, NarratorPrompt.DESCRIBE_ONLY)
-    thingsOnly(listed)?.let {
-        // Matt's words for how this should sound: "I'm having a hard time seeing
-        // it, but this is what I think it is."
-        return "It's hard to see clearly, but I think I can make out $it."
+    val started = android.os.SystemClock.elapsedRealtime()
+    fun elapsed() = (android.os.SystemClock.elapsedRealtime() - started) / 1000.0
+    var passes = 0
+    // Every answer carries its own token-limit flag (it may stop mid-sentence), so the flag
+    // always belongs to the very answer being finished, whichever pass came after it.
+    fun pass(photo: File, q: String, system: String = NarratorPrompt.SYSTEM): NarratorEngine.Answer {
+        passes++
+        return engine.describeAnswer(photo, q, system)
     }
-    return strippingExcuses(said) ?: ""
+    fun done(answer: String, why: String, hitTokenLimit: Boolean = false): String {
+        Log.i(TAG, "describe: ${engine.loadedLevel?.key} $passes pass(es) in ${"%.1f".format(elapsed())} s ($why)")
+        val clean = if (tellsThemToRetake(answer)) withoutRetakeAdvice(answer) else answer
+        return AnswerText.completeSentences(clean, hitTokenLimit)
+    }
+    fun doneWith(answer: NarratorEngine.Answer, why: String) = done(answer.text, why, answer.hitTokenLimit)
+    /** The answer's own sentences with the excuses taken out (a cut-off end trimmed first). */
+    fun excusesOut(answer: NarratorEngine.Answer) =
+        AnswerText.strippingExcuses(AnswerText.completeSentences(answer.text, answer.hitTokenLimit))
+
+    // A dim shot is brightened BEFORE the first pass (2026-11-04): on a budget phone each
+    // retry costs the whole answer time again, and brightening was all the retries did.
+    val firstFactor = meanLuma(shot)?.let { AnswerText.brightenFactor(it) }
+    val first = firstFactor?.let { factor ->
+        Log.i(TAG, "dim shot, brightened x${"%.1f".format(factor)} before the first pass")
+        brightenedCopy(context, shot, "whats-this-lit.jpg", factor)
+    } ?: shot
+    var said = pass(first, question)
+    val passSeconds = engine.lastPassSeconds.takeIf { it > 0 } ?: elapsed()
+    // The first pass of every photo is this phone's speed check: the first one
+    // ever sets the estimate, later ones keep it honest. Then fetch whatever
+    // level automatic mode now wants (on Wi-Fi only).
+    engine.loadedLevel?.let { level ->
+        ModelPicker.noteAnswer(context, level, if (isPage) PhotoKind.PAGE else PhotoKind.SCENE, passSeconds)
+        ModelDownloader.fetchWanted(context, automatic = true)
+    }
+    // "It's hard to see, but there's a lamp on a table" is the answer the prompt asks for,
+    // not a refusal. Only an answer with nothing described in it is retried.
+    if (!AnswerText.isRefusal(said.text)) return doneWith(said, "first answer")
+    Log.i(TAG, "first pass balked: ${said.text}")
+    // Every retry must fit the time budget: a phone that needs ~100 s a pass answers with
+    // what the first pass saw instead of spending seven more minutes (456 s on the Cricket).
+    fun canRetry() = AnswerText.retryFits(elapsed(), passSeconds)
+    val firstSaid = said
+
+    if (!canRetry()) return done(excusesOut(firstSaid), "slow phone, no retry")
+    // Every retry photo is at least as bright as the one before it, measured, never darker.
+    val brighterFactor = AnswerText.retryFactor(firstFactor, 1.8f)
+    val brighter = atLeastAsBright(brightenedCopy(context, shot, "whats-this-bright.jpg", brighterFactor), first)
+    said = pass(brighter, NarratorPrompt.forcedDescribe(isPage))
+    if (!AnswerText.isRefusal(said.text)) return doneWith(said, "forced retry")
+
+    if (!canRetry()) return done(excusesOut(said), "budget spent")
+    val brightest = atLeastAsBright(
+        brightenedCopy(context, shot, "whats-this-brightest.jpg", AnswerText.retryFactor(brighterFactor, 2.4f)), brighter,
+    )
+    said = pass(brightest, NarratorPrompt.PLAIN_DESCRIBE, NarratorPrompt.DESCRIBE_ONLY)
+    if (!AnswerText.isRefusal(said.text)) return doneWith(said, "describe-only retry")
+
+    if (canRetry()) {
+        val listed = pass(brightest, NarratorPrompt.LIST_THINGS, NarratorPrompt.DESCRIBE_ONLY)
+        AnswerText.thingsOnly(listed.text)?.let {
+            // Matt's words for how this should sound: "I'm having a hard time seeing
+            // it, but this is what I think it is."
+            return done("It's hard to see clearly, but I think I can make out $it.", "noun list")
+        }
+    }
+    return done(excusesOut(said), "nothing described")
+}
+
+/** Mean brightness (0-255) of [file], measured on an 1/8 copy, or null when it can't be read. */
+private fun meanLuma(file: File): Double? = try {
+    val small = BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = 8 })
+    if (small == null) null else {
+        val px = IntArray(small.width * small.height)
+        small.getPixels(px, 0, small.width, 0, 0, small.width, small.height)
+        small.recycle()
+        var sum = 0.0
+        for (c in px) sum += 0.299 * ((c shr 16) and 0xff) + 0.587 * ((c shr 8) and 0xff) + 0.114 * (c and 0xff)
+        if (px.isEmpty()) null else sum / px.size
+    }
+} catch (t: Throwable) {
+    Log.e(TAG, "could not measure the shot", t)
+    null
+}
+
+/** [retry] when it measures at least as bright as [earlier], else [earlier] (never a darker retry). */
+private fun atLeastAsBright(retry: File?, earlier: File): File {
+    if (retry == null) return earlier
+    val r = meanLuma(retry)
+    val e = meanLuma(earlier)
+    if (AnswerText.retryIsBrighter(r, e)) return retry
+    Log.i(TAG, "retry copy darker than the earlier photo (${r?.roundToInt()} < ${e?.roundToInt()}), keeping the earlier one")
+    return earlier
 }
 
 /**
@@ -978,57 +1163,6 @@ private fun brightenedCopy(context: Context, src: File, name: String, factor: Fl
     null
 }
 
-/**
- * Keep the comma-separated things and throw away any apology wrapped around
- * them. An instruction is not a thing: "hold the camera steady" came back from
- * the listing pass once and was read out as something visible in the room.
- */
-private fun thingsOnly(raw: String): String? {
-    var text = raw.trim().trim('"', '\'')
-    if (text.isEmpty()) return null
-    for (opener in listOf(
-        "in this picture, i can see", "in this photo, i can see",
-        "i can see", "i see", "the things i can see are",
-        "here is a list", "here are the things",
-    )) {
-        if (text.lowercase().startsWith(opener)) {
-            text = text.substring(opener.length)
-            break
-        }
-    }
-    val things = text.split(',', '\n', ';')
-        .map { it.trim().trim('.', ':', '-', '*') }
-        .filter { it.isNotEmpty() && it.length <= 40 && !looksLikeRefusal(it) && !isInstruction(it) }
-    if (things.isEmpty()) return null
-    val kept = things.take(4)
-    return if (kept.size == 1) kept[0]
-    else kept.dropLast(1).joinToString(", ") + " and " + kept.last()
-}
-
-private fun isInstruction(fragment: String): Boolean {
-    val verbs = listOf(
-        "hold", "move", "turn", "take", "try", "use", "ensure", "make sure",
-        "point", "adjust", "increase", "retry", "please", "consider",
-        "bring", "step", "add", "switch", "clean", "wipe", "check",
-    )
-    val f = fragment.lowercase().trim()
-    return verbs.any { f.startsWith("$it ") || f == it }
-}
-
-/** Cut the excuse sentences out and speak whatever description is left. */
-private fun strippingExcuses(sentence: String?): String? {
-    if (sentence.isNullOrBlank()) return null
-    val parts = sentence.split('.', '!', '?', ';')
-        .map { it.trim() }
-        .filter { it.isNotEmpty() }
-    val described = parts.filter { !looksLikeRefusal(it) }
-    if (described.isNotEmpty()) {
-        val rebuilt = described.joinToString(". ") + "."
-        if (rebuilt.length >= 12) return rebuilt
-    }
-    return "It's hard to see clearly, and I couldn't make out enough to say."
-}
-
 /** Same markers as the iPhone: an answer that only says to retake is a refusal. */
 private val RETAKE_ADVICE = listOf(
     "move closer", "move the phone", "move the camera", "hold the camera", "hold the phone", "hold it steady",
@@ -1042,26 +1176,6 @@ private fun tellsThemToRetake(s: String): Boolean = s.lowercase().let { t -> RET
 private fun withoutRetakeAdvice(s: String): String {
     val kept = s.split(Regex("(?<=[.!?])\\s+")).map { it.trim() }.filter { it.isNotEmpty() && !tellsThemToRetake(it) }
     return if (kept.isEmpty()) "I can't tell that for sure from this photo." else kept.joinToString(" ")
-}
-
-private fun looksLikeRefusal(s: String?): Boolean {
-    val t = s?.lowercase() ?: return true
-    // These must be REFUSAL phrases, not description words. "make out" on its own
-    // flagged "I can make out a cat on a bed" as a refusal — and the forced retry
-    // asks for exactly that wording, so every good answer was thrown away and the
-    // chain fell through to the floor line. Match the whole phrase.
-    val markers = listOf(
-        "can't make out", "cannot make out", "can not make out",
-        "couldn't make out", "could not make out",
-        "can't see", "cannot see", "can't read", "cannot read",
-        "can't tell", "cannot tell", "can't determine", "cannot determine",
-        "unable to", "too dark to", "too blurry to", "too dark and blurry",
-        "retake", "hold the camera still", "hold the phone still",
-        "turn on a light", "turn on the flash", "add some light",
-        "move closer", "take the picture again", "take it again",
-        "try again", "not clear enough", "no details are visible",
-    )
-    return markers.any { t.contains(it) }
 }
 
 /**
@@ -1236,6 +1350,9 @@ private class AskListener(private val context: Context) {
 
     val available: Boolean get() = SpeechRecognizer.isRecognitionAvailable(context)
 
+    /** Your language, so a question asked in it is heard in it (the phone's language otherwise). */
+    var language: String = "en"
+
     fun start() {
         destroy()
         partial = ""
@@ -1268,6 +1385,7 @@ private class AskListener(private val context: Context) {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                if (language != "en") putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
                 putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
             }
         )

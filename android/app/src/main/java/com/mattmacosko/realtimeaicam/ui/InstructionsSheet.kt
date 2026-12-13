@@ -1,5 +1,9 @@
 package com.mattmacosko.realtimeaicam.ui
 
+import androidx.compose.ui.res.stringResource
+import com.mattmacosko.realtimeaicam.AppLang
+import com.mattmacosko.realtimeaicam.R
+import androidx.compose.animation.ExitTransition
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import android.speech.tts.TextToSpeech
@@ -8,9 +12,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -48,23 +50,39 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-private const val TUTORIAL_TEXT =
-    "Welcome to RealTime AI Camera! Snap, detect, translate, all on device. " +
-        "There are three modes. Object Detection identifies everyday objects in real time. " +
-        "English Text to Speech reads printed English out loud. " +
-        "Translate. Point at printed Spanish to see instant English translation, spoken aloud and ready to copy. " +
-        "The Translate from control at the top picks another language, like French or German. " +
-        "Tap it, or with TalkBack swipe up or down on it. " +
-        "Each language, Spanish included, downloads once for the best translation, then works offline. " +
-        "Until then, Spanish still translates with the built-in dictionary. " +
-        "Controls: switch camera, toggle the lens, turn the flashlight on or off with one tap, " +
-        "pinch to zoom, reset or stop, speak results, copy text to history, and open settings. " +
-        "In the text reader and translator, the small button next to Speak switches between Tap to read, Auto read, which reads new text by itself, and Mute. " +
-        "Privacy first: everything runs on your device. No tracking, no accounts, no internet needed."
+// Rewritten for the new home (iOS parity, 2026-11-04): the same order as the home screen,
+// Read and Translate merged, Settings on home, Help Me Aim, Live Cam.
+/** One short paragraph, same words in the INFO GUIDE and the spoken tutorial (and on iOS), in the app's language. */
+fun yourLanguageGuide(): String = com.mattmacosko.realtimeaicam.translation.YourLanguageRules.guide()
+
+/** The spoken tutorial, in the app's language (2026-11-05: Spanish text in a Spanish voice). */
+private fun tutorialText(): String = listOf(
+    AppLang.str(R.string.e_tut_welcome),
+    AppLang.str(R.string.e_tut_home),
+    AppLang.str(R.string.e_tut_read, com.mattmacosko.realtimeaicam.translation.ReaderLanguages.all.size),
+    AppLang.str(R.string.e_tut_object_detection),
+    AppLang.str(R.string.e_tut_whats_this),
+    AppLang.str(R.string.e_tut_help_me_aim),
+    AppLang.str(R.string.e_tut_live_cam),
+    AppLang.str(R.string.e_tut_models),
+    yourLanguageGuide(),
+    AppLang.str(R.string.e_tut_private),
+).joinToString(" ")
+
+/** Say the tutorial in a voice for the app's language (the picked voice when it speaks it). */
+private fun speakTutorial(context: android.content.Context, tts: TextToSpeech) {
+    VoicePrefs.applyFor(context, tts, AppLang.code())
+    tts.speak(tutorialText(), TextToSpeech.QUEUE_FLUSH, null, "tutorial")
+}
+
+const val INSTRUCTIONS_TITLE_TAG = "instructionsTitle"
+/** The sheet slides up in 300 ms; focus moves once it is in place. */
+private const val INSTRUCTIONS_FOCUS_DELAY_MS = 450L
 
 /** iOS AppInstructionsView (UI_SPEC §4) as a slide-up sheet. */
 @Composable
@@ -84,7 +102,7 @@ fun InstructionsSheet(visible: Boolean, onDismiss: () -> Unit) {
                         t!!.setLanguage(java.util.Locale.US)
                     }
                 } catch (_: Throwable) {}
-                if (speaking) t!!.speak(TUTORIAL_TEXT, TextToSpeech.QUEUE_FLUSH, null, "tutorial")
+                if (speaking) speakTutorial(context, t!!)
             } else {
                 speaking = false
             }
@@ -109,6 +127,24 @@ fun InstructionsSheet(visible: Boolean, onDismiss: () -> Unit) {
         speaking = false
     }
 
+    // Opening (first-time-user test, 2026-11-04): TalkBack only read the app's name, then the
+    // scrolls were silent. Now its focus lands on the "Instructions" heading as the sheet opens,
+    // so it says the heading and swipes go on through the guide. Waits out the camera permission
+    // dialog that covers the sheet at first launch.
+    val view = androidx.compose.ui.platform.LocalView.current
+    androidx.compose.runtime.LaunchedEffect(visible) {
+        if (!visible) return@LaunchedEffect
+        kotlinx.coroutines.delay(INSTRUCTIONS_FOCUS_DELAY_MS)
+        if (A11yFocus.awaitWindowFocus(view)) A11yFocus.moveToSoon(view, INSTRUCTIONS_TITLE_TAG)
+    }
+
+    val doneWord = stringResource(R.string.e_done)
+    val welcome = stringResource(R.string.e_guide_welcome)
+    val stopAction = stringResource(R.string.e_guide_stop_action)
+    val playAction = stringResource(R.string.e_guide_play_action)
+    val stopLabel = stringResource(R.string.e_guide_stop_label)
+    val playLabel = stringResource(R.string.e_guide_play_label)
+
     BackHandler(enabled = visible) {
         stopAudio()
         onDismiss()
@@ -117,7 +153,9 @@ fun InstructionsSheet(visible: Boolean, onDismiss: () -> Unit) {
     AnimatedVisibility(
         visible = visible,
         enter = slideInVertically(tween(300)) { it } + fadeIn(tween(200)),
-        exit = slideOutVertically(tween(250)) { it } + fadeOut(tween(150)),
+        // Gone the moment Done is pressed (2026-11-04): while the sheet slid out it still
+        // covered the home screen and swallowed the next tap, on Read for example.
+        exit = ExitTransition.None,
     ) {
         Column(
             Modifier
@@ -137,7 +175,7 @@ fun InstructionsSheet(visible: Boolean, onDismiss: () -> Unit) {
             )
             Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
                 Text(
-                    "Done",
+                    stringResource(R.string.e_done),
                     fontSize = 17.sp,
                     color = IosColors.Blue,
                     modifier = Modifier
@@ -146,20 +184,25 @@ fun InstructionsSheet(visible: Boolean, onDismiss: () -> Unit) {
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                             role = Role.Button,
-                            onClickLabel = "Close the instructions",
+                            onClickLabel = stringResource(R.string.e_guide_close_action),
                         ) {
                             stopAudio()
                             onDismiss()
                         }
                         .padding(4.dp)
-                        .semantics { contentDescription = "Done" },
+                        .semantics { contentDescription = doneWord },
                 )
                 Text(
-                    "Instructions",
+                    stringResource(R.string.e_guide_title),
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White,
-                    modifier = Modifier.align(Alignment.Center),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .semantics {
+                            heading()
+                            testTag = INSTRUCTIONS_TITLE_TAG
+                        },
                 )
             }
 
@@ -172,8 +215,8 @@ fun InstructionsSheet(visible: Boolean, onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
                 Text(
-                    "👋 Welcome to RealTime AI Camera!",
-                    modifier = Modifier.semantics { contentDescription = "Welcome to RealTime AI Camera!" },
+                    "👋 $welcome",
+                    modifier = Modifier.semantics { contentDescription = welcome; heading() },
                     fontSize = 34.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
@@ -194,26 +237,18 @@ fun InstructionsSheet(visible: Boolean, onDismiss: () -> Unit) {
                         .clickable(
                             enabled = ttsReady,
                             role = Role.Button,
-                            onClickLabel = if (speaking) {
-                                "Stop the spoken instructions"
-                            } else {
-                                "Speak a full guide to the app"
-                            },
+                            onClickLabel = if (speaking) stopAction else playAction,
                         ) {
                             if (speaking) {
                                 stopAudio()
                             } else {
                                 speaking = true
-                                tts.speak(TUTORIAL_TEXT, TextToSpeech.QUEUE_FLUSH, null, "tutorial")
+                                speakTutorial(context, tts)
                             }
                         }
                         .padding(16.dp)
                         .clearAndSetSemantics {
-                            contentDescription = if (speaking) {
-                                "Stop audio tutorial"
-                            } else {
-                                "Play full audio tutorial"
-                            }
+                            contentDescription = if (speaking) stopLabel else playLabel
                         },
                 ) {
                     Spacer(Modifier.weight(1f))
@@ -224,7 +259,7 @@ fun InstructionsSheet(visible: Boolean, onDismiss: () -> Unit) {
                         modifier = Modifier.size(20.dp),
                     )
                     Text(
-                        if (speaking) "⏹ Stop Audio" else "🎧 Play Full Audio Tutorial",
+                        if (speaking) "⏹ " + stringResource(R.string.e_guide_stop_button) else "🎧 " + stringResource(R.string.e_guide_play_button),
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White,
@@ -233,54 +268,37 @@ fun InstructionsSheet(visible: Boolean, onDismiss: () -> Unit) {
                 }
 
                 Text(
-                    "Snap, Detect, Translate — all on-device.",
+                    stringResource(R.string.e_guide_tagline),
                     fontSize = 20.sp,
                     color = Color.White,
                 )
 
-                SectionHeader("✨ Modes")
-                ModeBlock(
-                    "🐶 Object Detection",
-                    "Point the camera at everyday objects and hear what they are — 600+ classes, live bounding boxes, adjustable confidence.",
-                )
-                ModeBlock(
-                    "🔠 English OCR",
-                    "Reads printed English text out loud in real time. Copy it, or have it spoken.",
-                )
-                ModeBlock(
-                    "🇲🇽→🇺🇸 Spanish to English Translate",
-                    "Point at printed Spanish to see instant English translation, spoken aloud and ready to copy. " +
-                        "The From button at the top picks another language, like French or German. " +
-                        "Each language, Spanish included, downloads once for the best translation, then works offline. " +
-                        "Until then, Spanish still translates with the built-in dictionary.",
-                )
+                // The five tools, in the same order as the home screen.
+                val languageCount = com.mattmacosko.realtimeaicam.translation.ReaderLanguages.all.size
+                ModeBlock("📖 " + stringResource(R.string.e_home_read), stringResource(R.string.e_guide_read, languageCount))
+                ModeBlock("🐶 " + stringResource(R.string.e_home_object_detection), stringResource(R.string.e_guide_object_detection))
+                ModeBlock("📄 " + stringResource(R.string.e_home_whats_this), stringResource(R.string.e_guide_whats_this))
+                ModeBlock("🎯 " + stringResource(R.string.e_home_help_me_aim), stringResource(R.string.e_guide_help_me_aim))
+                ModeBlock("💬 " + stringResource(R.string.e_guide_live_cam_title), stringResource(R.string.e_guide_live_cam))
+                ModeBlock("⚙️ " + stringResource(R.string.e_home_settings_label), stringResource(R.string.e_guide_settings))
+                ModeBlock("🌍 " + stringResource(R.string.e_yl_title), stringResource(R.string.e_yl_guide))
 
-                SectionHeader("🎛️ Controls")
-                BodyLine("🔄 Switch Camera — flip between rear and front")
-                BodyLine("🌐 Lens Toggle — wide / ultra-wide (when available)")
-                BodyLine("🔦 Flashlight — one tap on at full brightness, one tap off")
-                BodyLine("🤏 Pinch to Zoom")
-                BodyLine("🔁 Reset / Stop — clears text, translation, and stops speaking")
-                BodyLine("🗣️ Speak — hear detected or translated text")
-                BodyLine("👂 Reading mode — next to Speak: Tap to read, Auto read (new text is read by itself), or Mute")
-                BodyLine("📋 Copy to History — saved on this device")
-                BodyLine("⚙️ Settings — history, tips, privacy")
+                SectionHeader("🎛️ " + stringResource(R.string.e_guide_controls))
+                BodyLine("🔄 " + stringResource(R.string.e_guide_switch_camera))
+                BodyLine("🌐 " + stringResource(R.string.e_guide_lens))
+                BodyLine("🔦 " + stringResource(R.string.e_guide_flashlight))
+                BodyLine("🤏 " + stringResource(R.string.e_guide_pinch))
 
-                SectionHeader("🔒 Privacy First")
-                BodyLine("Works 100% offline — even in Airplane Mode", secondary = true)
-                BodyLine("No tracking, no analytics, no accounts", secondary = true)
-                BodyLine("Camera frames are processed on-device only", secondary = true)
-                BodyLine("Copy history stays on this device", secondary = true)
+                SectionHeader("🔒 " + stringResource(R.string.e_guide_private_title))
+                BodyLine(stringResource(R.string.e_guide_private_offline), secondary = true)
+                BodyLine(stringResource(R.string.e_guide_private_no_accounts), secondary = true)
 
-                SectionHeader("🙏 Credits")
-                BodyLine(
-                    "What's this? runs LFM3-Omni-2B by Liquid AI, on this phone, under the LFM Open License v1.0. " +
-                        "Nice Dreamz converted it to GGUF and shrank it (IQ2_XS text, Q4_K_M vision); the weights are otherwise unchanged.",
-                    secondary = true,
-                )
-                LicenseText("Read the LFM Open License v1.0", "licenses/LFM-Open-License-v1.0.txt")
-                BodyLine("On-device engine: llama.cpp by ggml-org (MIT)", secondary = true)
-                BodyLine("Object Detection: YOLOv8 by Ultralytics (AGPL-3.0), trained on Open Images V7 by Google (CC BY 4.0)", secondary = true)
+                SectionHeader("🙏 " + stringResource(R.string.e_guide_credits))
+                BodyLine(stringResource(R.string.e_guide_credit_lfm), secondary = true)
+                BodyLine(stringResource(R.string.e_guide_credit_quick), secondary = true)
+                LicenseText(stringResource(R.string.e_guide_read_license), "licenses/LFM-Open-License-v1.0.txt")
+                BodyLine(stringResource(R.string.e_guide_credit_llama), secondary = true)
+                BodyLine(stringResource(R.string.e_guide_credit_yolo), secondary = true)
 
                 Spacer(Modifier.height(24.dp))
             }
@@ -301,7 +319,7 @@ private fun ModeBlock(title: String, body: String) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
             title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = Color.White,
-            modifier = Modifier.semantics { contentDescription = title.withoutEmoji() },
+            modifier = Modifier.semantics { contentDescription = title.withoutEmoji(); heading() },
         )
         Text(body, fontSize = 17.sp, color = Color.White.copy(alpha = 0.9f), lineHeight = 23.sp)
     }
@@ -321,7 +339,7 @@ private fun LicenseText(label: String, asset: String) {
         Text(
             (if (open) "▾ " else "▸ ") + label,
             modifier = Modifier
-                .clickable(role = Role.Button, onClickLabel = if (open) "Hide the license" else "Show the license") { open = !open }
+                .clickable(role = Role.Button, onClickLabel = if (open) stringResource(R.string.e_guide_hide_license) else stringResource(R.string.e_guide_show_license)) { open = !open }
                 .semantics { contentDescription = label },
             fontSize = 15.sp,
             color = Color(0xFF64B5F6),

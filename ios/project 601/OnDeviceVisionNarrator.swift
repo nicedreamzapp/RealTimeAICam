@@ -36,8 +36,14 @@ actor OnDeviceVisionNarrator {
     /// llama.cpp reports it as eval -3, which on 10/29 left every later photo
     /// silent), so it waits for the app to be active, and on any failure drops
     /// the engine, reloads it and tries once more before giving up.
+    /// 300 tokens since 1.4.2: Sharp and Clear describe in far more detail, and
+    /// at the old 120 a long description stopped mid-sentence (AppleVis, 11/11).
+    /// If an answer still runs out of room, it ends on its last full sentence:
+    /// VoiceOver must never read half a thought. `wholeSentences` is off for
+    /// the comma list, which has no sentences to keep.
     private func run(_ engine: LlamaVisionEngine, system: String, question: String, image: CIImage,
-                     maxTokens: Int = 120, temperature: Float = 0) async throws -> String {
+                     maxTokens: Int = 300, temperature: Float = 0,
+                     wholeSentences: Bool = true) async throws -> String {
         func once(_ e: LlamaVisionEngine) async throws -> String {
             await Self.waitUntilActive()
             let answer = try await Task.detached(priority: .userInitiated) {
@@ -45,14 +51,16 @@ actor OnDeviceVisionNarrator {
                               maxTokens: maxTokens, temperature: temperature)
             }.value
             passStats.append(e.lastStats)
-            return answer
+            guard wholeSentences, e.lastStats.genTokens >= maxTokens else { return answer }
+            OnDeviceNarrator.log(read: "[ran out of room]", said: nil, extra: ["tokens": maxTokens])
+            return Self.endingOnFullSentence(answer)
         }
         do {
             return try await once(engine)
         } catch {
             OnDeviceNarrator.log(read: "[engine retry]", said: nil, extra: ["error": String(describing: error)])
             self.engine = nil
-            return try await once(try await loaded())
+            return try await once(try await loaded(engine.level))
         }
     }
 
@@ -65,9 +73,11 @@ actor OnDeviceVisionNarrator {
     }
 
     /// RT Cam's describe instruction. Since 1.3.6 the model is LFM3-Omni-2B
-    /// (untrained), benchmarked with exactly these words; Android uses the same.
+    /// (untrained), benchmarked with these words except the opening: since 1.4.2
+    /// it leads with a one-sentence summary so a long answer is useful from its
+    /// first line (Android still has the 1-3 sentence wording).
     private static let instructions = """
-    You are the eyes of a blind person. Look at the photo and say what matters in one to three short spoken sentences. If it is a page of mail, a bill, a label or a receipt: lead with what the page is and who sent it, then the number that matters, then the deadline, then what happens if it is ignored. Money owed to the person is money coming to them, never a bill. Use only what is printed. An issue date is not a deadline. A number is only money if a dollar sign or the word dollars is printed with it. Not every page is a bill; an advertisement owes nothing. If it is a place or a thing: say where they are, then what is nearby and where it is relative to them, then people and anything moving, then hazards. Plain words, no lists, no markdown. Never guess at names or senders that are not printed. Never refuse, never say you cannot see it, and never ask for another photo. If the shot is dark, blurry or cut off, say in a few words that it is hard to see and then describe whatever you can make out anyway: the shapes, the colours, where things are, and any words you can read.
+    You are the eyes of a blind person. Look at the photo and start with one short sentence that sums up what it is, then add what matters in a few more short spoken sentences. If it is a page of mail, a bill, a label or a receipt: lead with what the page is and who sent it, then the number that matters, then the deadline, then what happens if it is ignored. Money owed to the person is money coming to them, never a bill. Use only what is printed. An issue date is not a deadline. A number is only money if a dollar sign or the word dollars is printed with it. Not every page is a bill; an advertisement owes nothing. If it is a place or a thing: say where they are, then what is nearby and where it is relative to them, then people and anything moving, then hazards. Plain words, no lists, no markdown. Never guess at names or senders that are not printed. Never refuse, never say you cannot see it, and never ask for another photo. If the shot is dark, blurry or cut off, say in a few words that it is hard to see and then describe whatever you can make out anyway: the shapes, the colours, where things are, and any words you can read.
     """
 
     /// Hold-to-ask. Word for word ASK_SYSTEM in ~/vision-narrator/prompts.py,
@@ -82,7 +92,7 @@ actor OnDeviceVisionNarrator {
     /// stop. No page rules, no money rules, nothing that can be read as grounds
     /// to bounce the shot back at the person holding the camera.
     private static let describeOnlyInstructions = """
-    You are the eyes of a blind person. Describe what is in the photo in one to three short spoken sentences: the objects, their colours, where they are, any people, and any words you can read. Plain words, no lists, no markdown. If the photo is unclear, say so in a few words and then describe what you can make out anyway. Never say you cannot see it and never ask for another photo.
+    You are the eyes of a blind person. Describe what is in the photo: one short sentence that sums it up, then a few more short spoken sentences about the objects, their colours, where they are, any people, and any words you can read. Plain words, no lists, no markdown. If the photo is unclear, say so in a few words and then describe what you can make out anyway. Never say you cannot see it and never ask for another photo.
     """
 
     /// The feature flag: the model is either on the phone or it isn't. The name
@@ -121,7 +131,9 @@ actor OnDeviceVisionNarrator {
         guard !unavailable else { return nil }
         guard let photo = Self.downscaled(image, longSide: 1024) else { return nil }
         do {
-            let model = try await loaded()
+            // A follow-up stays on the level that just answered, so asking
+            // never waits on a second model load.
+            let model = try await loaded(engine?.level ?? ModelPicker.level(for: .scene))
             let started = Date()
             var said = Self.tidyKeepingShort(try await run(model, system: Self.askInstructions,
                                                            question: question, image: photo))
@@ -153,17 +165,27 @@ actor OnDeviceVisionNarrator {
         #endif
         guard let photo = Self.downscaled(image, longSide: longSide) else { return nil }
         do {
-            let model = try await loaded()
+            let photoKind: PhotoKind = kind == "page" ? .page : .scene
+            let level = ModelPicker.level(for: photoKind)
+            let model = try await loaded(level)
             // A fresh conversation per photo, on purpose: one letter must never
             // colour the next (the engine clears its memory on every call).
             let started = Date()
             let answer = try await run(model, system: Self.instructions, question: question, image: photo)
+            // The engine's own clock: time spent waiting behind another answer
+            // (the one-at-a-time lock) is not this phone being slow.
+            // Counted as a 120-token answer, as before 1.4.2: a longer description is not a slower phone, and
+            // Automatic must not drop a level because Sharp now says more.
+            let st = model.lastStats
+            let firstPass = (st.ttftMs + (st.totalMs - st.ttftMs) * min(1, 120 / Double(max(st.genTokens, 1)))) / 1000
+            ModelPicker.noteAnswer(level: model.level, kind: photoKind, seconds: firstPass)
             var said = Self.tidy(answer)
             // Wall-clock seconds from photo to sentence, on this phone. The M5
             // numbers never meant anything for the device; this does.
             var extra: [String: Any] = ["gate": gate,
                                         "seconds": (Date().timeIntervalSince(started) * 100).rounded() / 100,
-                                        "model": VisionModelStore.installedURL?.lastPathComponent ?? "?"]
+                                        "model": model.level.rawValue,
+                                        "first_pass": (firstPass * 100).rounded() / 100]
             // Never leave the user with a flat "I can't" — mail or scene. If the
             // model balked, ask once more and require an answer that leads with an
             // honest caveat instead of a refusal.
@@ -207,7 +229,7 @@ actor OnDeviceVisionNarrator {
                     + "Nouns only. No sentences, no explanations, no apologies."
                 let raw = try await run(
                     model, system: Self.describeOnlyInstructions, question: listing,
-                    image: Self.brightened(photo, ev: 2.6), maxTokens: 90, temperature: 0.6)
+                    image: Self.brightened(photo, ev: 2.6), maxTokens: 90, temperature: 0.6, wholeSentences: false)
                 if let things = Self.thingsOnly(raw) {
                     // Matt's words for what this should sound like: "I'm having a
                     // hard time seeing it, but this is what I think it is."
@@ -281,16 +303,52 @@ actor OnDeviceVisionNarrator {
         }.value
     }
 
-    private func loaded() async throws -> LlamaVisionEngine {
-        if let engine { return engine }
-        guard let url = VisionModelStore.installedURL else {
-            throw VisionNarratorError.noModelInBundle
+    /// Live Cam is opening and loads the same level with its own context: let
+    /// go of this one first, so two copies of the model never sit in memory.
+    /// The next What's this? loads it again.
+    func releaseEngine() { engine = nil }
+
+    /// The engine for `level`, loading it (and letting go of any other level
+    /// first, so two models never sit in memory together). A level that will
+    /// not load falls back to the bundled Balanced, and says so in the log.
+    private func loaded(_ level: ModelLevel) async throws -> LlamaVisionEngine {
+        if let engine, engine.level == level { return engine }
+        engine = nil
+        do {
+            guard let url = VisionModelStore.folder(level) else { throw VisionNarratorError.noModelInBundle }
+            let made = try await Task.detached(priority: .userInitiated) {
+                try LlamaVisionEngine(folder: url, level: level)
+            }.value
+            engine = made
+            return made
+        } catch {
+            guard level != .balanced else { throw error }
+            OnDeviceNarrator.log(read: "[level fallback]", said: nil,
+                                 extra: ["level": level.rawValue, "error": String(describing: error)])
+            return try await loaded(.balanced)
         }
-        let made = try await Task.detached(priority: .userInitiated) {
-            try LlamaVisionEngine(folder: url)
-        }.value
-        engine = made
-        return made
+    }
+
+    /// The first-launch speed check: one bundled photo on Balanced, timed on
+    /// this phone. Everything the picker estimates for the other levels is
+    /// scaled from this one number. Returns the seconds, or nil if it failed.
+    func speedCheck() async -> Double? {
+        guard let url = Bundle.main.url(forResource: "SpeedCheckPhoto", withExtension: "jpg"),
+              let photo = UIImage(contentsOfFile: url.path),
+              let image = Self.downscaled(photo, longSide: 768) else { return nil }
+        do {
+            let model = try await loaded(.balanced)
+            let ask = "What is in front of me? Describe the scene: the objects, any people, and where they are."
+            _ = try await run(model, system: Self.instructions, question: ask, image: image, maxTokens: 120)
+            let seconds = model.lastStats.totalMs / 1000
+            guard seconds > 0 else { return nil }
+            OnDeviceNarrator.log(read: "[speed check]", said: nil, extra: ["seconds": (seconds * 100).rounded() / 100])
+            return seconds
+        } catch {
+            OnDeviceNarrator.log(read: "[speed check]", said: nil, extra: ["error": String(describing: error)])
+            engine = nil
+            return nil
+        }
     }
 
     /// Redraws the photo so its long side is `longSide` points of pixels (never
@@ -312,6 +370,23 @@ actor OnDeviceVisionNarrator {
         }
         guard let cg = drawn.cgImage else { return nil }
         return CIImage(cgImage: cg)
+    }
+
+    /// Cuts a reply that ran out of room back to its last full sentence. Keeps
+    /// it as is when no sentence ended at all, so there is still an answer.
+    static func endingOnFullSentence(_ raw: String) -> String {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var lastEnd: String.Index?
+        var i = text.startIndex
+        while i < text.endIndex {
+            let next = text.index(after: i)
+            if ".!?".contains(text[i]), next == text.endIndex || text[next].isWhitespace || text[next] == "\"" {
+                lastEnd = next
+            }
+            i = next
+        }
+        guard let end = lastEnd else { return text }
+        return String(text[..<end]).trimmingCharacters(in: .whitespaces)
     }
 
     /// Strips the scaffolding small models like to wrap an answer in.

@@ -180,8 +180,9 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         set { SpeechManager.shared.selectedVoiceIdentifier = newValue }
     }
 
-    var availableEnglishVoices: [AVSpeechSynthesisVoice] {
-        SpeechManager.shared.availableEnglishVoices
+    /// The voices for the app's language (Spanish voices when the app is in Spanish).
+    var availableVoices: [AVSpeechSynthesisVoice] {
+        SpeechManager.shared.availableVoices
     }
 
     // MARK: - Internal Properties
@@ -254,6 +255,8 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
 
     // Observers
     private var orientationObserver: NSObjectProtocol?
+    /// LiDAR and memory-pressure observers, removed in cleanup() so none outlive the model.
+    private var notificationObservers: [NSObjectProtocol] = []
     private var rotationCoordinator: Any?
 
     // Zoom
@@ -280,10 +283,10 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         setupInitialState()
 
         // Observe LiDAR state changes
-        NotificationCenter.default.addObserver(forName: Notification.Name("LiDARStateChanged"), object: nil, queue: OperationQueue.main) { [weak self] _ in
+        notificationObservers.append(NotificationCenter.default.addObserver(forName: Notification.Name("LiDARStateChanged"), object: nil, queue: OperationQueue.main) { [weak self] _ in
             self?.isLiDARSupported = LiDARManager.shared.isSupported
             self?.useLiDAR = LiDARManager.shared.isEnabled
-        }
+        })
 
         // Force update after brief delay to ensure support check completes
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
@@ -302,13 +305,13 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         }
 
         // Add MemoryManager observers
-        NotificationCenter.default.addObserver(forName: Notification.Name.reduceQualityForMemory, object: nil, queue: .main) { [weak self] _ in
+        notificationObservers.append(NotificationCenter.default.addObserver(forName: Notification.Name.reduceQualityForMemory, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             clearDetections()
             // Note: intentionally NOT calling yoloProcessor.reset() here — it mutates
             // tracking dictionaries the decode queue also touches, and frees ~nothing.
-        }
-        NotificationCenter.default.addObserver(forName: Notification.Name.reduceFrameRate, object: nil, queue: .main) { [weak self] _ in
+        })
+        notificationObservers.append(NotificationCenter.default.addObserver(forName: Notification.Name.reduceFrameRate, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             frameRate = min(frameRate, 15)
             processEveryNFrames = 3
@@ -317,7 +320,7 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
                 frameRate = tierDefaultFrameRate
                 processEveryNFrames = 1
             }
-        }
+        })
     }
 
     private func setupInitialState() {
@@ -349,6 +352,8 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         if let observer = orientationObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        notificationObservers.removeAll()
 
         if #available(iOS 17.0, *) {
             (rotationCoordinator as? AVCaptureDevice.RotationCoordinator)?.removeObserver(self, forKeyPath: "videoRotationAngleForHorizonLevelCapture")
@@ -878,7 +883,7 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
             if !modelFailureNotified {
                 modelFailureNotified = true
                 DispatchQueue.main.async {
-                    self.showLiDARNotification("Detection engine failed to load — please restart the app")
+                    self.showLiDARNotification(L("Detection engine failed to load — please restart the app"))
                 }
             }
             return
@@ -1065,8 +1070,8 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         // be set on main or SwiftUI never shows the alert.
         DispatchQueue.main.async { [weak self] in
             self?.cameraPermissionAlert = CameraPermissionAlert(
-                title: "Camera Access Needed",
-                message: "This app requires access to your camera to function. Please allow camera access in Settings.",
+                title: L("Camera Access Needed"),
+                message: L("This app requires access to your camera to function. Please allow camera access in Settings."),
                 openSettings: {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
                         UIApplication.shared.open(url)

@@ -1,6 +1,9 @@
 package com.mattmacosko.realtimeaicam.ui
 
+import androidx.compose.ui.res.stringResource
+import com.mattmacosko.realtimeaicam.R
 import androidx.activity.compose.BackHandler
+import com.mattmacosko.realtimeaicam.findActivity
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -33,6 +36,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -55,25 +59,32 @@ fun MainScreen(
 ) {
     BackHandler(enabled = mode != AppMode.Home) { onModeChange(AppMode.Home) }
 
-    // Back on Home from a camera screen: a calm moment to ask for a rating, if one is due
-    // (RatePrompt, same rule as iOS).
-    val activityForRating = LocalContext.current as? android.app.Activity
-    var lastMode by remember { androidx.compose.runtime.mutableStateOf(mode) }
-    androidx.compose.runtime.LaunchedEffect(mode) {
-        if (mode == AppMode.Home && lastMode != AppMode.Home && activityForRating != null) {
-            com.mattmacosko.realtimeaicam.RatePrompt.askIfDue(activityForRating)
-        }
-        lastMode = mode
-    }
+    // The rating card is asked for right after a result is read aloud (RatePrompt), not here.
 
     val context = LocalContext.current
+
+    // Your language, said once on the first launch when the phone is in a language the app can
+    // translate into (and not English). Nothing downloads; Settings has the download row.
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        val p = context.getSharedPreferences(com.mattmacosko.realtimeaicam.translation.YourLanguage.PREFS, android.content.Context.MODE_PRIVATE)
+        val announced = p.getBoolean(com.mattmacosko.realtimeaicam.translation.YourLanguage.ANNOUNCED_KEY, false)
+        val phone = com.mattmacosko.realtimeaicam.translation.YourLanguage.phoneLanguage()
+        if (com.mattmacosko.realtimeaicam.translation.YourLanguageRules.shouldAnnounceFirstLaunch(phone, announced)) {
+            p.edit().putBoolean(com.mattmacosko.realtimeaicam.translation.YourLanguage.ANNOUNCED_KEY, true).apply()
+            val line = com.mattmacosko.realtimeaicam.translation.YourLanguageRules.firstLaunchLine(
+                com.mattmacosko.realtimeaicam.translation.YourLanguage.code(context))
+            android.util.Log.i("YourLanguage", "first launch: $line")
+            AppVoice.get(context).speak(line)
+        }
+    }
 
     // iOS parity: the iPhone interface is portrait-only (pbxproj
     // UISupportedInterfaceOrientations = Portrait) and LiveOCRView has no
     // orientation handling, so Home + both OCR screens lock portrait here.
     // Detection is the one screen that rearranges for sideways holding on
     // iOS, so it alone rotates freely.
-    val activity = context as? android.app.Activity
+    // LocalContext may be AppLang's language wrapper around the activity: unwrap it.
+    val activity = remember(context) { context.findActivity() }
     DisposableEffect(mode) {
         activity?.requestedOrientation =
             if (mode == AppMode.ObjectDetection) {
@@ -97,6 +108,40 @@ fun MainScreen(
     }
 
     var showVoiceGrid by remember { androidx.compose.runtime.mutableStateOf(false) }
+    var showHomeSettings by remember { androidx.compose.runtime.mutableStateOf(false) }
+    // A voice for the home screen's own lines (Live Cam coming soon, Home), made on first use.
+    var homeVoice by remember { androidx.compose.runtime.mutableStateOf<com.mattmacosko.realtimeaicam.camera.SpeechAnnouncer?>(null) }
+    DisposableEffect(Unit) { onDispose { homeVoice?.shutdown() } }
+    fun homeCue(line: String, stillWanted: () -> Boolean = { true }) {
+        val voice = homeVoice ?: com.mattmacosko.realtimeaicam.camera.SpeechAnnouncer(context)
+            .also { homeVoice = it }
+        voice.cue(line, stillWanted)
+    }
+    // Done on the guide (first-time-user test, 2026-11-04): home came back in silence with
+    // TalkBack's focus on nothing. Now "Home" is said, then TalkBack lands on Settings.
+    val view = androidx.compose.ui.platform.LocalView.current
+    var guideClosed by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    // The mode now, not when the guide closed: leaving home during the waits drops the cue.
+    val currentMode by androidx.compose.runtime.rememberUpdatedState(mode)
+    androidx.compose.runtime.LaunchedEffect(guideClosed) {
+        if (guideClosed == 0 || currentMode != AppMode.Home) return@LaunchedEffect
+        if (!A11yFocus.awaitWindowFocus(view) || currentMode != AppMode.Home) return@LaunchedEffect
+        homeCue(com.mattmacosko.realtimeaicam.camera.UiCue.HOME) { currentMode == AppMode.Home }
+        if (com.mattmacosko.realtimeaicam.camera.UiCue.screenReaderOn(context)) {
+            kotlinx.coroutines.delay(com.mattmacosko.realtimeaicam.camera.UiCue.HOME_FOCUS_DELAY_MS)
+            if (currentMode == AppMode.Home) A11yFocus.moveToSoon(view, HOME_FIRST_CONTROL_TAG)
+        }
+    }
+    // Live Cam's "coming soon", also on screen: with the volume at 0 the spoken line alone
+    // left the tap with no feedback at all (Cricket, 2026-11-04). Each tap restarts it.
+    var liveCamTaps by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    var liveCamNoteShown by remember { androidx.compose.runtime.mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(liveCamTaps) {
+        if (liveCamTaps == 0) return@LaunchedEffect
+        liveCamNoteShown = true
+        kotlinx.coroutines.delay(LIVE_CAM_NOTE_MS)
+        liveCamNoteShown = false
+    }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         when (mode) {
@@ -104,18 +149,63 @@ fun MainScreen(
                 val voiceModel = rememberVoicePickerModel(context)
                 HomeScreen(
                     versionLabel = versionLabel,
-                    voiceLabel = voiceModel.selected?.display ?: "System Voice",
+                    voiceLabel = voiceModel.selected?.display ?: stringResource(R.string.e_voice_system),
                     voiceEmoji = voiceModel.selected?.emoji ?: "🧑",
-                    onEnglishOcr = { onModeChange(AppMode.OcrEnglish) },
-                    onSpanishOcr = { onModeChange(AppMode.OcrSpanish) },
+                    // Read + Translate are one button; it opens the way it was left.
+                    onRead = {
+                        onModeChange(
+                            if (com.mattmacosko.realtimeaicam.translation.ReaderChoice.opensTranslating(context)) {
+                                AppMode.OcrSpanish
+                            } else {
+                                AppMode.OcrEnglish
+                            }
+                        )
+                    },
                     onObjectDetection = { onModeChange(AppMode.ObjectDetection) },
                     onWhatsThis = { onModeChange(AppMode.WhatsThis) },
                     onHelpMeAim = { onModeChange(AppMode.HelpMeAim) },
+                    // Layout only for now: the button is there, Live Cam itself is not built yet.
+                    onLiveCam = {
+                        // Said once: by TalkBack when it is on, else by the app's voice (it was
+                        // heard twice, 2026-11-04). Also shown on screen below.
+                        homeCue(com.mattmacosko.realtimeaicam.camera.UiCue.LIVE_CAM_COMING_SOON)
+                        liveCamTaps++
+                    },
+                    onSettings = { showHomeSettings = true },
                     onInfo = { showInstructions = true },
                     onVoicePicker = { showVoiceGrid = true },
                 )
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = liveCamNoteShown,
+                    enter = androidx.compose.animation.fadeIn(),
+                    exit = androidx.compose.animation.fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        // The bars and cutout read live from the window, like the Volume-is-off
+                        // banner: Compose kept portrait insets after a rotation, so in landscape
+                        // the note could sit under a side nav bar (11/04 review).
+                        .liveSafePadding(horizontal = true, bottom = true)
+                        .padding(bottom = 96.dp, start = 24.dp, end = 24.dp),
+                ) {
+                    Text(
+                        stringResource(R.string.e_cue_live_cam_soon),
+                        color = Color.White,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xF0202024), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                            .testTag("liveCamComingSoon"),
+                    )
+                }
                 if (showVoiceGrid) {
                     VoiceGridPopup(voiceModel, onDismiss = { showVoiceGrid = false })
+                }
+                if (showHomeSettings) {
+                    BackHandler { showHomeSettings = false }
+                    SettingsOverlay(zoom = 1f, onDismiss = { showHomeSettings = false }, fromHome = true)
                 }
             }
 
@@ -124,11 +214,19 @@ fun MainScreen(
             }
 
             AppMode.OcrEnglish -> CameraGate(hasCameraPermission, onRequestPermission) {
-                OcrScreen(isSpanish = false, onBack = { onModeChange(AppMode.Home) })
+                OcrScreen(
+                    isSpanish = false,
+                    onBack = { onModeChange(AppMode.Home) },
+                    onSwitchReader = { onModeChange(if (it) AppMode.OcrSpanish else AppMode.OcrEnglish) },
+                )
             }
 
             AppMode.OcrSpanish -> CameraGate(hasCameraPermission, onRequestPermission) {
-                OcrScreen(isSpanish = true, onBack = { onModeChange(AppMode.Home) })
+                OcrScreen(
+                    isSpanish = true,
+                    onBack = { onModeChange(AppMode.Home) },
+                    onSwitchReader = { onModeChange(if (it) AppMode.OcrSpanish else AppMode.OcrEnglish) },
+                )
             }
 
             AppMode.WhatsThis -> CameraGate(hasCameraPermission, onRequestPermission) {
@@ -145,10 +243,17 @@ fun MainScreen(
         // Instructions sheet over Home (first launch + INFO button)
         InstructionsSheet(
             visible = showInstructions && mode == AppMode.Home,
-            onDismiss = { showInstructions = false },
+            onDismiss = {
+                showInstructions = false
+                guideClosed++
+            },
         )
     }
 }
+
+/** The home screen's first control, where TalkBack lands after the guide closes. */
+const val HOME_FIRST_CONTROL_TAG = "homeSettings"
+private const val LIVE_CAM_NOTE_MS = 3_000L
 
 @Composable
 private fun CameraGate(
@@ -178,11 +283,11 @@ fun BackPill(onBack: () -> Unit) {
     ) {
         Icon(
             Icons.Default.ArrowBackIosNew,
-            contentDescription = "Back",
+            contentDescription = stringResource(R.string.e_back),
             tint = Color.White,
             modifier = Modifier.size(16.dp),
         )
-        Text("Back", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.White)
+        Text(stringResource(R.string.e_back), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.White)
     }
 }
 
@@ -210,7 +315,7 @@ private fun OcrPlaceholder(modeLabel: String, onBack: () -> Unit) {
             )
         }
         Text(
-            "Live OCR coming in the next build",
+            stringResource(R.string.e_live_ocr_soon),
             color = Color.White.copy(alpha = 0.6f),
             fontSize = 14.sp,
             modifier = Modifier.align(Alignment.Center),
@@ -228,6 +333,10 @@ fun DetectionScreen(pipeline: DetectionPipeline, onBack: () -> Unit) {
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
+            // Screen stays awake while this camera view is on screen (AppleVis user LaBoheme,
+            // 2026-11-07: auto-lock locked the phone mid-task). Android clears it on its own
+            // when the view leaves the screen or the app goes to the background.
+            keepScreenOn = true
         }
     }
 
@@ -270,7 +379,7 @@ fun DetectionScreen(pipeline: DetectionPipeline, onBack: () -> Unit) {
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = "Model not loaded",
+                        text = stringResource(R.string.e_model_not_loaded),
                         color = IosColors.Red,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
@@ -298,7 +407,7 @@ fun PermissionRequest(onRequestPermission: () -> Unit) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = "RealTime AI Cam needs the camera to detect objects.",
+            text = stringResource(R.string.e_camera_needed),
             color = Color.White,
             fontSize = 16.sp,
             textAlign = TextAlign.Center,
@@ -307,7 +416,7 @@ fun PermissionRequest(onRequestPermission: () -> Unit) {
             onClick = onRequestPermission,
             modifier = Modifier.padding(top = 20.dp),
         ) {
-            Text("Grant camera access")
+            Text(stringResource(R.string.e_grant_camera))
         }
     }
 }
