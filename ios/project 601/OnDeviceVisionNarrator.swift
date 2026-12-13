@@ -26,6 +26,24 @@ actor OnDeviceVisionNarrator {
     private var container: ModelContainer?
     private var unavailable = false
 
+    // TEST-ONLY (old-model speed comparison, never shipped): per-pass timings for PhotoSetTest.
+    struct PassStat: Sendable { var ttftMs: Double; var totalMs: Double; var encodeMs: Double; var promptTokens: Int; var genTokens: Int }
+    private(set) var passStats: [PassStat] = []
+    func resetPassStats() { passStats = [] }
+    private func timed(_ session: ChatSession, _ question: String, _ image: CIImage) async throws -> String {
+        let t0 = Date(); var first = -1.0; var out = ""; var pt = -1; var gt = -1; var enc = -1.0
+        for try await g in session.streamDetails(to: question, images: [.ciImage(image)]) {
+            switch g {
+            case .chunk(let c): if first < 0 { first = Date().timeIntervalSince(t0) * 1000 }; out += c
+            case .info(let i): pt = i.promptTokenCount; gt = i.generationTokenCount; enc = i.promptTime * 1000
+            default: break
+            }
+        }
+        passStats.append(PassStat(ttftMs: first, totalMs: Date().timeIntervalSince(t0) * 1000,
+                                  encodeMs: enc, promptTokens: pt, genTokens: gt))
+        return out
+    }
+
     /// Word for word the instruction the model was tuned against. Do not edit
     /// without retuning — a drifted prompt asks a question it was never taught.
     private static let instructions = """
@@ -92,7 +110,7 @@ actor OnDeviceVisionNarrator {
                 additionalContext: ["enable_thinking": false]
             )
             let started = Date()
-            var said = Self.tidyKeepingShort(try await session.respond(to: question, image: .ciImage(photo)))
+            var said = Self.tidyKeepingShort(try await timed(session, question, photo))
             // "I can't tell for sure, but I can see..." is the trained honest
             // answer, so no refusal retry here. Only instructions a blind person
             // cannot act on get cut: "move closer, turn on a light, take another"
@@ -139,7 +157,7 @@ actor OnDeviceVisionNarrator {
                 additionalContext: ["enable_thinking": false]
             )
             let started = Date()
-            let answer = try await session.respond(to: question, image: .ciImage(photo))
+            let answer = try await timed(session, question, photo)
             var said = Self.tidy(answer)
             // Wall-clock seconds from photo to sentence, on this phone. The M5
             // numbers never meant anything for the device; this does.
@@ -167,8 +185,7 @@ actor OnDeviceVisionNarrator {
                     processing: UserInput.Processing(resize: nil),
                     additionalContext: ["enable_thinking": false]
                 )
-                if let retry = Self.tidy(try await retrySession.respond(
-                        to: forced, image: .ciImage(Self.brightened(photo, ev: 1.6)))) {
+                if let retry = Self.tidy(try await timed(retrySession, forced, Self.brightened(photo, ev: 1.6))) {
                     said = retry
                     extra["forced_describe"] = true
                 }
@@ -186,8 +203,7 @@ actor OnDeviceVisionNarrator {
                     processing: UserInput.Processing(resize: nil),
                     additionalContext: ["enable_thinking": false]
                 )
-                if let last = Self.tidy(try await lastSession.respond(
-                        to: plain, image: .ciImage(Self.brightened(photo, ev: 2.2)))) {
+                if let last = Self.tidy(try await timed(lastSession, plain, Self.brightened(photo, ev: 2.2))) {
                     said = last
                     extra["plain_describe"] = true
                 }
@@ -206,8 +222,7 @@ actor OnDeviceVisionNarrator {
                     processing: UserInput.Processing(resize: nil),
                     additionalContext: ["enable_thinking": false]
                 )
-                let raw = try await listSession.respond(
-                    to: listing, image: .ciImage(Self.brightened(photo, ev: 2.6)))
+                let raw = try await timed(listSession, listing, Self.brightened(photo, ev: 2.6))
                 if let things = Self.thingsOnly(raw) {
                     // Matt's words for what this should sound like: "I'm having a
                     // hard time seeing it, but this is what I think it is."
