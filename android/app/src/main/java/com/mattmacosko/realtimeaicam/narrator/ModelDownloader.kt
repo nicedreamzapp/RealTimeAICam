@@ -3,8 +3,6 @@ package com.mattmacosko.realtimeaicam.narrator
 import com.mattmacosko.realtimeaicam.AppLang
 import com.mattmacosko.realtimeaicam.R
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.speech.tts.TextToSpeech
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
@@ -146,44 +144,43 @@ object ModelDownloader {
         if (level.isBundled) return
         delete(context, level)
         ModelPicker.markRemoved(context, level)
+        ModelPicker.clearApproved(context, level)
         if (ModelPicker.pendingLevel(context) == level) ModelPicker.setPending(context, null)
     }
 
     /** The person tapped Download on a level: it is wanted again and becomes the choice once installed. */
     fun requestByUser(context: Context, level: ModelLevel) {
         if (level.isBundled) return
-        ModelPicker.clearRemoved(context, level)
         ModelPicker.setPending(context, level)
+        startApproved(context, level)
+    }
+
+    /** A download the person said yes to (Download, or yes to Automatic's question). */
+    fun startApproved(context: Context, level: ModelLevel) {
+        if (level.isBundled) return
+        ModelPicker.clearRemoved(context, level)
+        ModelPicker.markApproved(context, level)
         start(context, level)
     }
 
-    /** Picks up levels whose download was cut off by the app closing. */
+    /**
+     * Picks up downloads the person said yes to that were cut off by the app closing. A
+     * partial download nobody said yes to (or one they stopped or deleted) is dropped.
+     */
     fun resumeInterrupted(context: Context) {
+        // Before 1.27 a download the person asked for was only recorded as pending: count that
+        // as their yes, so an update doesn't throw away a half-finished download.
+        ModelPicker.pendingLevel(context)?.let { if (!it.isBundled) ModelPicker.markApproved(context, it) }
         for (level in ModelLevel.entries) {
             if (level.isBundled || !level.staging(context).isDirectory || level.isInstalled(context)) continue
-            // A level the person deleted or stopped never comes back on its own: drop its leftovers.
-            if (level in ModelPicker.removed(context)) level.staging(context).deleteRecursively()
-            else start(context, level)
+            if (level in ModelPicker.approved(context) && level !in ModelPicker.removed(context)) start(context, level)
+            else level.staging(context).deleteRecursively()
         }
-    }
-
-    /** Wi-Fi or any other connection that doesn't count against a data plan. */
-    fun onUnmeteredNetwork(context: Context): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
     /** Levels automatic mode wants that are not here yet. */
     fun missingWanted(context: Context): List<ModelLevel> =
         ModelLevel.entries.filter { it in ModelPicker.wanted(context) && !it.isInstalled(context) }
-
-    /** Starts what automatic mode wants; `automatic` ones wait for Wi-Fi. */
-    fun fetchWanted(context: Context, automatic: Boolean) {
-        if (automatic && !onUnmeteredNetwork(context)) return
-        missingWanted(context).forEach { start(context, it) }
-    }
 
     @Synchronized
     private fun next(context: Context) {

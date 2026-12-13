@@ -209,11 +209,11 @@ fun MainScreen(
                 }
             }
 
-            AppMode.ObjectDetection -> CameraGate(hasCameraPermission, onRequestPermission) {
+            AppMode.ObjectDetection -> CameraGate(hasCameraPermission, onRequestPermission, onBack = { onModeChange(AppMode.Home) }) {
                 DetectionScreen(pipeline, onBack = { onModeChange(AppMode.Home) })
             }
 
-            AppMode.OcrEnglish -> CameraGate(hasCameraPermission, onRequestPermission) {
+            AppMode.OcrEnglish -> CameraGate(hasCameraPermission, onRequestPermission, onBack = { onModeChange(AppMode.Home) }) {
                 OcrScreen(
                     isSpanish = false,
                     onBack = { onModeChange(AppMode.Home) },
@@ -221,7 +221,7 @@ fun MainScreen(
                 )
             }
 
-            AppMode.OcrSpanish -> CameraGate(hasCameraPermission, onRequestPermission) {
+            AppMode.OcrSpanish -> CameraGate(hasCameraPermission, onRequestPermission, onBack = { onModeChange(AppMode.Home) }) {
                 OcrScreen(
                     isSpanish = true,
                     onBack = { onModeChange(AppMode.Home) },
@@ -229,11 +229,11 @@ fun MainScreen(
                 )
             }
 
-            AppMode.WhatsThis -> CameraGate(hasCameraPermission, onRequestPermission) {
+            AppMode.WhatsThis -> CameraGate(hasCameraPermission, onRequestPermission, onBack = { onModeChange(AppMode.Home) }) {
                 WhatsThisScreen(detection = pipeline, onBack = { onModeChange(AppMode.Home) })
             }
 
-            AppMode.HelpMeAim -> CameraGate(hasCameraPermission, onRequestPermission) {
+            AppMode.HelpMeAim -> CameraGate(hasCameraPermission, onRequestPermission, onBack = { onModeChange(AppMode.Home) }) {
                 com.mattmacosko.realtimeaicam.aim.HelpMeAimScreen(
                     onBack = { onModeChange(AppMode.Home) },
                 )
@@ -259,9 +259,10 @@ private const val LIVE_CAM_NOTE_MS = 3_000L
 private fun CameraGate(
     hasPermission: Boolean,
     onRequestPermission: () -> Unit,
+    onBack: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    if (hasPermission) content() else PermissionRequest(onRequestPermission)
+    if (hasPermission) content() else PermissionRequest(onRequestPermission, onBack)
 }
 
 /** "‹ Back" glass pill (UI_SPEC §2.1). */
@@ -277,13 +278,17 @@ fun BackPill(onBack: () -> Unit) {
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
+                // TalkBack says "Back, button" (it was read as plain text, and twice).
+                role = androidx.compose.ui.semantics.Role.Button,
+                onClickLabel = stringResource(R.string.e_back_click),
                 onClick = { if (debouncer.tryFire()) onBack() },
             )
             .padding(vertical = 10.dp, horizontal = 16.dp),
     ) {
         Icon(
             Icons.Default.ArrowBackIosNew,
-            contentDescription = stringResource(R.string.e_back),
+            // The word next to it already says Back.
+            contentDescription = null,
             tint = Color.White,
             modifier = Modifier.size(16.dp),
         )
@@ -398,25 +403,34 @@ fun DetectionScreen(pipeline: DetectionPipeline, onBack: () -> Unit) {
 }
 
 @Composable
-fun PermissionRequest(onRequestPermission: () -> Unit) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(32.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text(
-            text = stringResource(R.string.e_camera_needed),
-            color = Color.White,
-            fontSize = 16.sp,
-            textAlign = TextAlign.Center,
-        )
-        Button(
-            onClick = onRequestPermission,
-            modifier = Modifier.padding(top = 20.dp),
+fun PermissionRequest(onRequestPermission: () -> Unit, onBack: () -> Unit) {
+    Box(Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(32.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(stringResource(R.string.e_grant_camera))
+            Text(
+                text = stringResource(R.string.e_camera_needed),
+                color = Color.White,
+                fontSize = 16.sp,
+                textAlign = TextAlign.Center,
+            )
+            Button(
+                onClick = onRequestPermission,
+                modifier = Modifier.padding(top = 20.dp),
+            ) {
+                Text(stringResource(R.string.e_grant_camera))
+            }
         }
+        // The same Back as every camera screen, top left (there was no way back but the
+        // system gesture).
+        Box(
+            Modifier
+                .liveSafePadding(horizontal = true, top = true)
+                .padding(top = 40.dp, start = 20.dp),
+        ) { BackPill(onBack) }
     }
 }

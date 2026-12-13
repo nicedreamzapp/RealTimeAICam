@@ -63,7 +63,6 @@ import com.mattmacosko.realtimeaicam.narrator.ModelDownloader
 import com.mattmacosko.realtimeaicam.narrator.ModelLevel
 import com.mattmacosko.realtimeaicam.narrator.ModelPicker
 import com.mattmacosko.realtimeaicam.narrator.ModelPriority
-import com.mattmacosko.realtimeaicam.narrator.NarratorEngine
 import com.mattmacosko.realtimeaicam.narrator.PhotoKind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -156,9 +155,8 @@ private fun rowSentence(context: Context, level: ModelLevel): String {
         state is ModelDownloader.State.Downloading -> parts += AppLang.str(R.string.e_models_downloading, (state.progress * 100).toInt())
         state is ModelDownloader.State.Queued -> parts += AppLang.str(R.string.e_models_waiting)
         state is ModelDownloader.State.Verifying -> parts += AppLang.str(R.string.e_models_checking)
-        level.isBundled -> {}
-        level.isInstalled(context) -> parts += AppLang.str(R.string.e_models_on_phone)
-        else -> parts += AppLang.str(R.string.e_models_not_downloaded, level.sizeText())
+        // On the phone / not downloaded is the row's highlighted tag, not repeated here.
+        else -> {}
     }
     if (state is ModelDownloader.State.Failed) parts += AppLang.str(R.string.e_models_last_failed)
     if (ModelPicker.pendingLevel(context) == level && !level.isInstalled(context)) parts += AppLang.str(R.string.e_models_used_after_download, level.title)
@@ -179,6 +177,7 @@ private fun ModelsChooser(onDone: () -> Unit) {
     // Nothing downloads and nothing is deleted without a yes first (Matt, 11/08).
     var askDownload by remember { mutableStateOf<ModelLevel?>(null) }
     var askDelete by remember { mutableStateOf<ModelLevel?>(null) }
+    var askStop by remember { mutableStateOf<ModelLevel?>(null) }
     var askAutomatic by remember { mutableStateOf<List<ModelLevel>?>(null) }
 
     fun say(text: String) { A11yAnnounce.say(view, text) }
@@ -203,11 +202,17 @@ private fun ModelsChooser(onDone: () -> Unit) {
     fun delete(level: ModelLevel) {
         val freed = ModelLevel.sizeText(level.bytesOnPhone(context))
         val wasChoice = ModelPicker.manualLevel(context) == level
+        val wasScene = level == ModelPicker.level(context, PhotoKind.SCENE)
+        val wasPage = level == ModelPicker.level(context, PhotoKind.PAGE)
+        val wasInUse = wasScene || wasPage
         ModelDownloader.remove(context, level)
         // The one in use is gone: fall back to the best one still on the phone, and stay there.
         if (wasChoice) ModelPicker.setManualLevel(context, ModelPicker.bestInstalled(context, PhotoKind.SCENE))
-        NarratorEngine.get(context).select(ModelPicker.level(context, PhotoKind.SCENE))
-        say(AppLang.str(R.string.e_models_deleted, level.title, freed))
+        // Name the one that now does the job the deleted one did.
+        val now = ModelPicker.level(context, if (wasScene || !wasPage) PhotoKind.SCENE else PhotoKind.PAGE)
+        // No engine call here: every pass picks its own level (and select waits for a pass).
+        val line = AppLang.str(R.string.e_models_deleted, level.title, freed)
+        say(if (wasInUse) line + " " + AppLang.str(R.string.e_models_now_using, now.title) else line)
         refresh++
     }
 
@@ -239,22 +244,12 @@ private fun ModelsChooser(onDone: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
             ) {
-                // On this phone: every model file that is really here, its size, and a visible Delete.
-                val onPhone = ModelLevel.entries.filter { it.isInstalled(context) }
-                val total = onPhone.sumOf { it.bytesOnPhone(context) }
+                // One line on what is here, then ONE list of every model with its status in words.
                 item {
-                    SectionTitle(
-                        stringResource(R.string.e_models_on_this_phone) + ". " +
-                            stringResource(R.string.e_models_space_used, ModelLevel.sizeText(total)),
+                    Text(
+                        onPhoneSummary(context), fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Color.White,
+                        modifier = Modifier.padding(vertical = 4.dp),
                     )
-                }
-                if (onPhone.none { !it.isBundled }) item {
-                    Text(stringResource(R.string.e_models_only_builtin), fontSize = 14.sp, color = IosColors.Gray,
-                        modifier = Modifier.padding(vertical = 4.dp))
-                }
-                val inUse = setOf(ModelPicker.level(context, PhotoKind.SCENE), ModelPicker.level(context, PhotoKind.PAGE))
-                for (level in onPhone) item(key = "stored-${level.key}") {
-                    StoredRow(level, inUse = level in inUse, onDelete = { askDelete = level })
                 }
                 item {
                     Text(
@@ -262,18 +257,20 @@ private fun ModelsChooser(onDone: () -> Unit) {
                         fontSize = 16.sp, color = Color.White, modifier = Modifier.padding(vertical = 8.dp),
                     )
                 }
-                item { SectionTitle(stringResource(R.string.e_models_what_matters)) }
-                for (p in ModelPriority.entries) item {
-                    BigRow(p.title, p.explanation, selected = p == priority) {
-                        ModelPicker.setPriority(context, p)
-                        say(AppLang.str(R.string.e_models_selected, p.title))
-                        offerAutomatic()
-                        refresh++
-                    }
-                }
                 item { SectionTitle(stringResource(R.string.e_models_which)) }
                 item {
-                    BigRow(stringResource(R.string.e_models_automatic), modelsSummary(context), selected = choice == null) {
+                    val auto = choice == null
+                    ModelRow(
+                        title = stringResource(R.string.e_models_automatic),
+                        tags = if (auto) listOf(stringResource(R.string.e_models_tag_using) to Teal) else emptyList(),
+                        detail = modelsSummary(context),
+                        spoken = listOfNotNull(
+                            stringResource(R.string.e_models_automatic),
+                            if (auto) stringResource(R.string.e_models_spoken_using) else null,
+                        ).joinToString(", ") + ". " + modelsSummary(context),
+                        primary = if (auto) null else stringResource(R.string.e_models_use_this) to IosColors.Blue,
+                        highlighted = auto,
+                    ) {
                         ModelPicker.setManualLevel(context, null)
                         ModelPicker.setPending(context, null)
                         say(AppLang.str(R.string.e_models_automatic_selected, modelsSummary(context)))
@@ -281,45 +278,92 @@ private fun ModelsChooser(onDone: () -> Unit) {
                         refresh++
                     }
                 }
-                for (level in ModelLevel.entries) item {
+                val inUse = setOf(ModelPicker.level(context, PhotoKind.SCENE), ModelPicker.level(context, PhotoKind.PAGE))
+                for (level in ModelLevel.entries) item(key = "level-${level.key}") {
                     val state = ModelDownloader.state(context, level)
                     val busy = state is ModelDownloader.State.Downloading || state is ModelDownloader.State.Queued ||
                         state is ModelDownloader.State.Verifying
+                    val installed = level.isInstalled(context)
+                    val fits = level.fitsThisPhone(context)
+                    val using = installed && level in inUse
+                    val size = ModelLevel.sizeText(if (installed) level.bytesOnPhone(context) else level.bytes)
+                    val tags = buildList {
+                        when {
+                            installed && level.isBundled -> add(stringResource(R.string.e_models_tag_builtin) to Teal)
+                            installed -> add(stringResource(R.string.e_models_tag_on_phone) to Teal)
+                            busy -> {}
+                            else -> add(stringResource(R.string.e_models_tag_not_downloaded, level.sizeText()) to IosColors.Gray)
+                        }
+                        if (using) add(stringResource(R.string.e_models_tag_using) to IosColors.Green)
+                    }
+                    val spoken = buildList {
+                        add(level.title)
+                        add(
+                            when {
+                                installed && level.isBundled -> AppLang.str(R.string.e_models_spoken_builtin)
+                                installed -> AppLang.str(R.string.e_models_spoken_on_phone)
+                                else -> AppLang.str(R.string.e_models_spoken_not_downloaded)
+                            }
+                        )
+                        if (using) add(AppLang.str(R.string.e_models_spoken_using))
+                        add(spokenSize(if (installed) level.bytesOnPhone(context) else level.bytes))
+                    }.joinToString(", ") + ". " + rowSentence(context, level) + " " + level.technicalLine()
+                    // The one thing a tap does, also the visible button: use it, get it, or stop it.
+                    val primary: Pair<String, Color>? = when {
+                        !fits -> null
+                        busy -> stringResource(R.string.e_models_stop_button) to IosColors.Red
+                        !installed -> stringResource(R.string.e_models_download_button) to Teal
+                        using && choice == level -> null
+                        choice == level -> null
+                        else -> stringResource(R.string.e_models_use_this) to IosColors.Blue
+                    }
                     val actions = buildList {
-                        if (!level.isBundled && level.isInstalled(context)) add(
-                            CustomAccessibilityAction(AppLang.str(R.string.e_models_delete_action, level.title, level.sizeText())) {
+                        if (!level.isBundled && installed) add(
+                            CustomAccessibilityAction(AppLang.str(R.string.e_models_delete_action, level.title, size)) {
                                 askDelete = level; true
                             },
                         )
                         if (busy) add(
                             CustomAccessibilityAction(AppLang.str(R.string.e_models_stop_action, level.title)) {
-                                stop(level); true
+                                askStop = level; true
                             },
                         )
                     }
-                    BigRow(
-                        level.title, rowSentence(context, level), selected = choice == level,
+                    ModelRow(
+                        title = level.title,
+                        tags = tags,
+                        detail = rowSentence(context, level),
                         note = level.technicalLine(),
-                        dimmed = !level.fitsThisPhone(context),
+                        spoken = spoken,
+                        dimmed = !fits,
                         progress = (state as? ModelDownloader.State.Downloading)?.progress,
+                        primary = primary,
+                        // A busy row's Stop asks first; a tap on the row itself only says where it is.
+                        onPrimary = if (busy) ({ askStop = level }) else null,
+                        secondary = if (!level.isBundled && installed && !busy)
+                            stringResource(R.string.e_models_delete_word) to { askDelete = level } else null,
                         actions = actions,
-                        // A download in progress gets a visible Stop button on its row (Delete lives in On this phone).
-                        visibleAction = if (busy) stringResource(R.string.e_models_stop_button) to { stop(level); true } else null,
+                        highlighted = using,
                     ) {
                         when {
-                            !level.fitsThisPhone(context) -> say(AppLang.str(R.string.e_models_level_too_big, level.title))
-                            level.isInstalled(context) -> {
+                            !fits -> say(AppLang.str(R.string.e_models_level_too_big, level.title))
+                            busy -> say(rowSentence(context, level))
+                            installed -> {
                                 ModelPicker.setManualLevel(context, level)
                                 ModelPicker.setPending(context, null)
                                 say(AppLang.str(R.string.e_models_level_selected_ready, level.title))
                             }
-                            busy -> {
-                                // Already coming down: it becomes the choice when it lands.
-                                ModelPicker.setPending(context, level)
-                                say(AppLang.str(R.string.e_models_used_after_download, level.title))
-                            }
                             else -> askDownload = level
                         }
+                        refresh++
+                    }
+                }
+                item { SectionTitle(stringResource(R.string.e_models_what_matters)) }
+                for (p in ModelPriority.entries) item {
+                    BigRow(p.title, p.explanation, selected = p == priority) {
+                        ModelPicker.setPriority(context, p)
+                        say(AppLang.str(R.string.e_models_selected, p.title))
+                        offerAutomatic()
                         refresh++
                     }
                 }
@@ -352,7 +396,7 @@ private fun ModelsChooser(onDone: () -> Unit) {
                 confirmColor = Teal,
                 onConfirm = {
                     askAutomatic = null
-                    levels.forEach { ModelPicker.clearRemoved(context, it); ModelDownloader.start(context, it) }
+                    levels.forEach { ModelDownloader.startApproved(context, it) }
                     refresh++
                 },
                 // Not now (or closing the question) means no: Automatic leaves them alone from here on.
@@ -362,6 +406,17 @@ private fun ModelsChooser(onDone: () -> Unit) {
                     refresh++
                 },
                 cancel = AppLang.str(R.string.e_models_not_now),
+            )
+        }
+        askStop?.let { level ->
+            ConfirmDialog(
+                title = AppLang.str(R.string.e_models_stop_title, level.title),
+                body = AppLang.str(R.string.e_models_stop_body),
+                confirm = AppLang.str(R.string.e_models_stop_button),
+                confirmColor = IosColors.Red,
+                onConfirm = { askStop = null; stop(level) },
+                onCancel = { askStop = null },
+                cancel = AppLang.str(R.string.e_models_keep_downloading),
             )
         }
         askDelete?.let { level ->
@@ -406,43 +461,6 @@ private fun ConfirmDialog(
             }
         },
     )
-}
-
-/** One model file on the phone: name, size, in use, and a visible Delete (none for the built-in one). */
-@Composable
-private fun StoredRow(level: ModelLevel, inUse: Boolean, onDelete: () -> Unit) {
-    val context = LocalContext.current
-    val size = ModelLevel.sizeText(level.bytesOnPhone(context))
-    val detail = buildString {
-        append(if (level.isBundled) AppLang.str(R.string.e_models_builtin_row, size) else AppLang.str(R.string.e_models_downloaded_row, size))
-        if (inUse) append(" ").append(AppLang.str(R.string.e_models_in_use))
-    }
-    val deleteLabel = AppLang.str(R.string.e_models_delete_action, level.title, size)
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 64.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color.White.copy(alpha = 0.08f))
-            .clearAndSetSemantics {
-                contentDescription = "${level.title}. $detail"
-                if (!level.isBundled) {
-                    // One stop: double-tap (or the actions menu) asks before deleting.
-                    role = Role.Button
-                    onClick(deleteLabel) { onDelete(); true }
-                    customActions = listOf(CustomAccessibilityAction(deleteLabel) { onDelete(); true })
-                }
-            }
-            .padding(14.dp),
-    ) {
-        Icon(Icons.Default.Memory, null, tint = if (inUse) Teal else IosColors.Gray, modifier = Modifier.size(26.dp))
-        Column(Modifier.weight(1f).padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(level.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-            Text(detail, fontSize = 14.sp, color = IosColors.Gray)
-        }
-        if (!level.isBundled) RowButton(stringResource(R.string.e_models_delete_word), IosColors.Red, onDelete)
-    }
 }
 
 /** A real, thumb-sized button inside a row (the row itself carries it for TalkBack). */
@@ -514,3 +532,124 @@ private fun BigRow(
     }
 }
 
+
+/** "On this phone: Balanced (built in), Quick." / only the built-in one / none at all. */
+private fun onPhoneSummary(context: Context): String {
+    val here = ModelLevel.entries.filter { it.isInstalled(context) }
+    return when {
+        here.isEmpty() -> AppLang.str(R.string.e_models_summary_none)
+        here.all { it.isBundled } -> AppLang.str(R.string.e_models_only_builtin)
+        else -> AppLang.str(
+            R.string.e_models_summary_on_phone,
+            here.joinToString(", ") {
+                if (it.isBundled) AppLang.str(R.string.e_models_builtin_name, it.title) else it.title
+            },
+        )
+    }
+}
+
+/** A size as TalkBack should say it: "1.4 gigabytes", never "GB". */
+private fun spokenSize(bytes: Long): String =
+    if (bytes >= 1_000_000_000L) AppLang.str(R.string.e_models_gigabytes, String.format(AppLang.locale(), "%.1f", bytes / 1e9))
+    else AppLang.str(R.string.e_models_megabytes, String.format(AppLang.locale(), "%.0f", bytes / 1e6))
+
+/**
+ * One model, one row, one TalkBack stop: its status as highlighted words ("On this phone",
+ * "Built in", "Not downloaded · 1.12 GB", "Using now"), the plain sentence, and at most two
+ * buttons ([primary] is also what a tap on the row does unless [onPrimary] gives it its own
+ * action, as Stop does; [secondary] is Delete).
+ */
+@Composable
+private fun ModelRow(
+    title: String,
+    tags: List<Pair<String, Color>>,
+    detail: String,
+    spoken: String,
+    note: String? = null,
+    dimmed: Boolean = false,
+    progress: Float? = null,
+    primary: Pair<String, Color>? = null,
+    onPrimary: (() -> Unit)? = null,
+    secondary: Pair<String, () -> Unit>? = null,
+    actions: List<CustomAccessibilityAction> = emptyList(),
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 64.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.White.copy(alpha = if (highlighted) 0.16f else 0.08f))
+            .border(1.5.dp, if (highlighted) IosColors.Green else Color.Transparent, RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .clearAndSetSemantics {
+                contentDescription = spoken
+                role = Role.Button
+                onClick(if (onPrimary == null) primary?.first else null) { onClick(); true }
+                val all = actions + listOfNotNull(
+                    secondary?.takeIf { s -> actions.none { it.label.startsWith(s.first) } }?.let { s ->
+                        CustomAccessibilityAction(s.first) { s.second(); true }
+                    },
+                )
+                if (all.isNotEmpty()) customActions = all
+            }
+            .padding(14.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
+                color = if (dimmed) IosColors.Gray else Color.White)
+            if (tags.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for ((text, color) in tags) Tag(text, color)
+            }
+            Text(detail, fontSize = 14.sp, color = IosColors.Gray)
+            if (note != null) Text(note, fontSize = 12.sp, color = IosColors.Gray)
+            if (progress != null) LinearProgressIndicator(progress = { progress }, color = Teal,
+                modifier = Modifier.fillMaxWidth())
+        }
+        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(start = 10.dp)) {
+            if (primary != null) RowButton(primary.first, primary.second, onPrimary ?: onClick)
+            if (secondary != null) RowButton(secondary.first, IosColors.Red, secondary.second)
+        }
+    }
+}
+
+/** A highlighted status word on a model row. */
+@Composable
+private fun Tag(text: String, color: Color) {
+    Text(
+        text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.Black,
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(color, RoundedCornerShape(8.dp))
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    )
+}
+
+/**
+ * No model at all on the phone: say so plainly and offer the download once (ever). The
+ * smallest level that fits is offered; Not now never asks again.
+ */
+@Composable
+internal fun NoModelOffer(onDone: () -> Unit) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("model_picker", Context.MODE_PRIVATE) }
+    if (prefs.getBoolean(NO_MODEL_OFFERED, false)) { androidx.compose.runtime.LaunchedEffect(Unit) { onDone() }; return }
+    val level = ModelLevel.entries.lastOrNull { !it.isBundled && it.fitsThisPhone(context) } ?: run {
+        androidx.compose.runtime.LaunchedEffect(Unit) { onDone() }; return
+    }
+    fun close() { prefs.edit().putBoolean(NO_MODEL_OFFERED, true).apply(); onDone() }
+    ConfirmDialog(
+        title = AppLang.str(R.string.e_models_none_title),
+        body = AppLang.str(R.string.e_models_none_body, level.title, level.sizeText()),
+        confirm = AppLang.str(R.string.e_models_download_word),
+        confirmColor = Teal,
+        onConfirm = { ModelDownloader.requestByUser(context, level); close() },
+        onCancel = { close() },
+        cancel = AppLang.str(R.string.e_models_not_now),
+    )
+}
+
+private const val NO_MODEL_OFFERED = "no_model_offered"

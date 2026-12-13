@@ -147,7 +147,7 @@ class AimPipeline(
     }
 
     /** True when the describing model is on this phone (Help Me Aim's backup). */
-    fun canDescribe(): Boolean = narrator.hasModel()
+    fun canDescribe(): Boolean = narrator.hasAnyModel()
 
     /** This phone's seconds per look with the scene model, or null before the first answer. */
     fun lookSeconds(): Int? = com.mattmacosko.realtimeaicam.narrator.ModelPicker.estimate(
@@ -546,7 +546,7 @@ class AimPipeline(
         // first and captions after, because the model can take a minute on a
         // slow phone and the picture must not wait on it.
         var description: String? = null
-        if (withContext(Dispatchers.IO) { narrator.hasModel() }) {
+        if (withContext(Dispatchers.IO) { narrator.hasAnyModel() }) {
             say(AimPhrases.describing)
             _done.value = AimPhrases.capitalized(AimPhrases.describing)
             description = withContext(Dispatchers.IO) {

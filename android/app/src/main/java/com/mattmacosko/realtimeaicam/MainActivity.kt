@@ -38,10 +38,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 1.24 model picker: finish any cut-off model download, and fetch the
-        // level this phone wants if it is on Wi-Fi.
+        // Finish a model download the person said yes to that was cut off. Nothing new starts
+        // here: a download only ever begins from a yes in Models.
         com.mattmacosko.realtimeaicam.narrator.ModelDownloader.resumeInterrupted(this)
-        com.mattmacosko.realtimeaicam.narrator.ModelDownloader.fetchWanted(this, automatic = true)
         // Rating card: never during the first launch (RatePrompt).
         if (savedInstanceState == null) RatePrompt.noteLaunch(this) else RatePrompt.attach(this)
         // Your language: which translation packs are already on the phone (asks, never downloads).
@@ -121,6 +120,12 @@ class MainActivity : ComponentActivity() {
         val requested = ShortcutFeature.modeFor(intent?.getStringExtra(ShortcutFeature.EXTRA)) ?: return
         intent?.removeExtra(ShortcutFeature.EXTRA)
         appMode = requested
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // The rating card shows over whichever screen is in front (ShareActivity takes it too).
+        RatePrompt.attach(this)
     }
 
     override fun onStop() {

@@ -15,12 +15,12 @@ object SpeedCheck {
         if (!photo.isFile) context.assets.open("speedcheck.jpg").use { i -> photo.outputStream().use { i.copyTo(it) } }
         val engine = NarratorEngine.get(context)
         engine.select(ModelLevel.BALANCED)
-        val said = engine.describe(photo, NarratorPrompt.SCENE_QUESTION)
+        // 120 tokens, as before 1.29: the first-launch check stays as quick as it was.
+        val said = engine.describe(photo, NarratorPrompt.SCENE_QUESTION, maxTokens = 120)
         val seconds = engine.lastPassSeconds
         Log.i("SpeedCheck", "balanced answered in $seconds s: $said")
         if (said.isBlank() || seconds <= 0) null else seconds.also {
             ModelPicker.setBalancedSeconds(context, it)
-            ModelDownloader.fetchWanted(context, automatic = true)
         }
     } catch (t: Throwable) {
         Log.e("SpeedCheck", "failed", t)

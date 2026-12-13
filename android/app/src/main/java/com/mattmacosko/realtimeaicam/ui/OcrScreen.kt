@@ -592,6 +592,8 @@ fun OcrScreen(isSpanish: Boolean, onBack: () -> Unit, onSwitchReader: (translati
 
         // Settings overlay (spec §3.7)
         if (showSettings) {
+            // System back closes Settings and stays on Read (it used to go Home).
+            androidx.activity.compose.BackHandler { showSettings = false }
             SettingsOverlay(zoom = zoom, onDismiss = { showSettings = false })
         }
     }

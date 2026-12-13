@@ -28,5 +28,7 @@ internal object NarratorNative {
     ): String
     /** "ttftMs,totalMs,encodeMs,promptTokens,genTokens" of the last describe call. */
     external fun nativeLastStats(handle: Long): String
+    /** Stops (true) the describe running now on [handle], or clears the stop (false). */
+    external fun nativeSetAbort(handle: Long, abort: Boolean)
     external fun nativeFree(handle: Long)
 }

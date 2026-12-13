@@ -152,4 +152,5 @@
     <string name="f_wt_repeat_click">Repetir el resumen en voz alta</string>
     <string name="f_wt_clear_click">Borrar el resumen y dejar de hablar</string>
     <string name="f_wt_model_missing">El modelo de visión aún no está instalado en este teléfono.</string>
+    <string name="f_wt_cant_run">El modelo que describe no puede funcionar en este teléfono.</string>
 </resources>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Imagen compartida (grupo h): una foto enviada desde el menú Compartir de otra app. -->
+<resources>
+    <string name="h_share_mode">Imagen compartida</string>
+    <string name="h_share_mode_desc">Modo, describiendo una imagen compartida desde otra app</string>
+    <string name="h_share_looking">Mirando la imagen compartida</string>
+    <string name="h_share_photo">La imagen que compartiste</string>
+    <string name="h_share_open_failed">Lo siento, no se pudo abrir esa imagen. Intenta compartirla de nuevo.</string>
+    <string name="h_share_description">Descripción</string>
+    <string name="h_share_description_label">Descripción. %1$s</string>
+    <string name="h_share_question_label">Preguntaste: %1$s</string>
+    <string name="h_share_answer_label">Respuesta: %1$s</string>
+    <string name="h_share_you_asked">Preguntaste</string>
+    <string name="h_share_hold_hint">Mantén pulsado, di tu pregunta y suelta para oír la respuesta sobre esta imagen</string>
+    <string name="h_still_looking">Todavía estoy mirando. Pregunta de nuevo en un momento.</string>
+    <string name="h_share_queued">Entendido. Te respondo en cuanto termine de mirar.</string>
+    <string name="h_share_too_big">Esa imagen es demasiado grande para abrirla aquí.</string>
+    <string name="h_share_task_label">Imagen compartida – RealTime AI Cam</string>
+</resources>

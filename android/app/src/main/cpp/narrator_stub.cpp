@@ -15,6 +15,10 @@ Java_com_mattmacosko_realtimeaicam_narrator_NarratorNative_nativeDescribe(
 }
 
 JNIEXPORT void JNICALL
+Java_com_mattmacosko_realtimeaicam_narrator_NarratorNative_nativeSetAbort(
+        JNIEnv *, jobject, jlong, jboolean) {}
+
+JNIEXPORT void JNICALL
 Java_com_mattmacosko_realtimeaicam_narrator_NarratorNative_nativeFree(
         JNIEnv *, jobject, jlong) {}
 }

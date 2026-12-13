@@ -97,4 +97,5 @@
     <string name="g_aim_take_another">Tomar otra</string>
     <string name="g_aim_take_another_hint">Apunta otra vez a %1$s</string>
     <string name="g_aim_back_to_three">Volver a las tres opciones</string>
+    <string name="g_aim_go_home_action">Ir a la pantalla de inicio</string>
 </resources>

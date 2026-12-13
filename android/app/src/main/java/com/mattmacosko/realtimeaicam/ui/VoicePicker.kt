@@ -250,6 +250,8 @@ fun VoiceGridPopup(
     val useVoice = stringResource(R.string.e_voice_use)
     val selectedWord = stringResource(R.string.e_selected)
     val notSelectedWord = stringResource(R.string.e_not_selected)
+    // System back closes the list, like a tap outside it (it used to leave the app).
+    androidx.activity.compose.BackHandler(onBack = onDismiss)
     // Full-screen scrim to dismiss on outside tap
     Box(
         Modifier

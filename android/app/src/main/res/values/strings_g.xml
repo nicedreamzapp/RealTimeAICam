@@ -97,4 +97,5 @@
     <string name="g_aim_take_another">Take Another</string>
     <string name="g_aim_take_another_hint">Aim at %1$s again</string>
     <string name="g_aim_back_to_three">Back to the three choices</string>
+    <string name="g_aim_go_home_action">Go to home screen</string>
 </resources>

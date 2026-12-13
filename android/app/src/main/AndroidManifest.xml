@@ -43,6 +43,26 @@
                 android:name="android.app.shortcuts"
                 android:resource="@xml/shortcuts" />
         </activity>
+        <!-- Share menu: a picture from Photos, WhatsApp, Chrome... opens the Shared picture
+             screen. One copy only, in a task of its own: a second share replaces the picture
+             in it (onNewIntent) instead of stacking another screen, the launcher's
+             MainActivity is never duplicated inside another app, and Back finishes it, which
+             returns to the app the picture came from. -->
+        <activity
+            android:name=".ShareActivity"
+            android:label="@string/h_share_task_label"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.share"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <!-- The share sheet shows the app's name; the activity label above is only what
+                 Recents shows, so its card is told apart from the app's own. -->
+            <intent-filter android:label="@string/app_name">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
         <!-- Matt 2026-09-21: the only thing that goes online is a language pack download.
              ML Kit ships a usage-stats uploader (Google datatransport); removing its backend
              means stats have nowhere to go and are dropped on the phone. -->

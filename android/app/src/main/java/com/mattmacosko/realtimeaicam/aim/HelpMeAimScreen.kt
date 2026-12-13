@@ -57,6 +57,8 @@ import com.mattmacosko.realtimeaicam.AppLang
 import com.mattmacosko.realtimeaicam.R
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -111,7 +113,8 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
     }
     // Spanish app (2026-11-05): object names inside the app's Spanish lines go through Your
     // language's translator once (never on the main thread, never a download). See AimNames.
-    remember {
+    // Set once when the screen opens; declared before the pipeline's effects, so it runs first.
+    DisposableEffect(Unit) {
         AimNames.translate = { text, lang ->
             if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
                 null
@@ -119,6 +122,7 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
                 com.mattmacosko.realtimeaicam.translation.YourLanguage.translateBlocking(text, "en", lang)
             }
         }
+        onDispose { }
     }
     val pipeline = remember { AimPipeline(context, speaker) }
     val listener = remember { AimListener(context) }
@@ -320,7 +324,16 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
         }
     }
 
+    // System back does what the on-screen Back does: a sub-screen goes to the three choices,
+    // the choices go Home (MainScreen's handler). It used to jump Home from anywhere.
+    androidx.activity.compose.BackHandler(enabled = phase != AimPhase.CHOOSING) { backToChoices() }
+    // TalkBack's "Go to home screen" action on a sub-screen's Back button.
+    val goHome: () -> Unit = { backToChoices(); onBack() }
+
     Box(Modifier.fillMaxSize().background(Color.Black)) {
+        androidx.compose.runtime.CompositionLocalProvider(
+            LocalAimGoHome provides if (phase == AimPhase.CHOOSING) null else goHome,
+        ) {
         when (phase) {
             AimPhase.CHOOSING -> Choices(
                 onBack = { onBack() },
@@ -379,6 +392,7 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
                 onBack = { backToChoices() },
             )
         }
+        }
         // Can't be heard? Say why (2026-11-04). The beeps play on the same volume.
         com.mattmacosko.realtimeaicam.ui.SpeechProblemBanner(
             speaker,
@@ -391,6 +405,9 @@ fun HelpMeAimScreen(onBack: () -> Unit) {
 }
 
 // MARK: - Pieces, one for one with the iPhone
+
+/** Straight Home from a sub-screen (TalkBack action on its Back button); null on the choices. */
+private val LocalAimGoHome = androidx.compose.runtime.staticCompositionLocalOf<(() -> Unit)?> { null }
 
 @Composable
 private fun TopBar(title: String, backLabel: String, onBack: () -> Unit) {
@@ -413,7 +430,7 @@ private fun TopBar(title: String, backLabel: String, onBack: () -> Unit) {
             modifier = Modifier.fillMaxWidth().padding(horizontal = 100.dp).semantics { heading() },
         )
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-            SmallButton(stringResource(R.string.g_aim_back_chevron), backLabel, onBack)
+            SmallButton(stringResource(R.string.g_aim_back_chevron), backLabel, isBack = true, onClick = onBack)
         }
     }
 }
@@ -423,8 +440,10 @@ private fun TopBar(title: String, backLabel: String, onBack: () -> Unit) {
  * filled button. Used for Back, the camera switch and the flashlight.
  */
 @Composable
-private fun SmallButton(text: String, label: String, onClick: () -> Unit) {
+private fun SmallButton(text: String, label: String, isBack: Boolean = false, onClick: () -> Unit) {
     val shape = RoundedCornerShape(50)
+    val goHome = if (isBack) LocalAimGoHome.current else null
+    val goHomeLabel = stringResource(R.string.g_aim_go_home_action)
     Box(
         Modifier
             .clip(shape)
@@ -432,7 +451,15 @@ private fun SmallButton(text: String, label: String, onClick: () -> Unit) {
             .border(1.5.dp, Color.White.copy(alpha = 0.7f), shape)
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp)
-            .clearAndSetSemantics { contentDescription = label.withoutEmoji() },
+            .clearAndSetSemantics {
+                contentDescription = label.withoutEmoji()
+                role = androidx.compose.ui.semantics.Role.Button
+                if (goHome != null) {
+                    customActions = listOf(
+                        androidx.compose.ui.semantics.CustomAccessibilityAction(goHomeLabel) { goHome(); true },
+                    )
+                }
+            },
         contentAlignment = Alignment.Center,
     ) {
         Text(text, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
@@ -607,7 +634,7 @@ private fun Asking(
                     val name = names[word] ?: word
                     SmallButton(name.replaceFirstChar { it.uppercase() }, stringResource(R.string.g_aim_look_for, name)) { onPickRecent(word) }
                 }
-                SmallButton(stringResource(R.string.g_aim_clear_list), stringResource(R.string.g_aim_clear_recent), onClearRecent)
+                SmallButton(stringResource(R.string.g_aim_clear_list), stringResource(R.string.g_aim_clear_recent), onClick = onClearRecent)
             }
         }
         Spacer(Modifier.weight(1f))
@@ -646,20 +673,20 @@ private fun Aiming(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                SmallButton(stringResource(R.string.g_aim_back), stringResource(R.string.g_aim_back_to_choices), onBack)
+                SmallButton(stringResource(R.string.g_aim_back), stringResource(R.string.g_aim_back_to_choices), isBack = true, onClick = onBack)
                 Spacer(Modifier.weight(1f))
                 if (isFace) {
                     SmallButton(
                         stringResource(if (isFront) R.string.g_aim_back_cam else R.string.g_aim_front_cam),
                         stringResource(if (isFront) R.string.g_aim_switch_back else R.string.g_aim_switch_front),
-                        onToggleCamera,
+                        onClick = onToggleCamera,
                     )
                 }
                 if (!isFront) {
                     SmallButton(
                         stringResource(if (torchOn) R.string.g_aim_torch_on_pill else R.string.g_aim_torch_off_pill),
                         stringResource(if (torchOn) R.string.g_aim_torch_on_label else R.string.g_aim_torch_off_label),
-                        onToggleTorch,
+                        onClick = onToggleTorch,
                     )
                 }
             }

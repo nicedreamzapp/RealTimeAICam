@@ -14,8 +14,8 @@ android {
         applicationId = "com.mattmacosko.realtimeaicam"
         minSdk = 26
         targetSdk = 36
-        versionCode = 32
-        versionName = "1.26"
+        versionCode = 36
+        versionName = "1.30"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         externalNativeBuild {

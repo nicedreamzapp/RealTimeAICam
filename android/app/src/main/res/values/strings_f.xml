@@ -152,4 +152,5 @@
     <string name="f_wt_repeat_click">Repeat the summary out loud</string>
     <string name="f_wt_clear_click">Clear the summary and stop speaking</string>
     <string name="f_wt_model_missing">The vision model is not installed on this phone yet.</string>
+    <string name="f_wt_cant_run">The describing model can\'t run on this phone.</string>
 </resources>

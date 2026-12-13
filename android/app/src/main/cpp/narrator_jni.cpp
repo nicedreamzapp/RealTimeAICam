@@ -1,3 +1,4 @@
+#include <atomic>
 // JNI bridge to llama.cpp + mtmd so the Android app can run its vision model
 // on device: LFM3-Omni-2B by Liquid AI (untrained, IQ2_XS text + vision-only
 // Q4_K_M mmproj) since 1.23. One image in, one spoken answer out, no network.
@@ -29,6 +30,10 @@ struct narrator {
     // timings of the last describe call, read by the on-phone test
     int64_t last_ttft_ms = 0, last_total_ms = 0, last_encode_ms = 0;
     int last_prompt_tokens = 0, last_gen_tokens = 0;
+    // Set from another thread to stop the pass running now (nobody wants its answer any more).
+    // llama.cpp checks it between graph nodes of every text decode; the token loop checks it
+    // per token. The vision encoder itself runs to the end of its one graph.
+    std::atomic<bool> abort_flag{false};
 };
 
 std::string jstr(JNIEnv * env, jstring s) {
@@ -152,6 +157,9 @@ Java_com_mattmacosko_realtimeaicam_narrator_NarratorNative_nativeInit(
 
     auto * n = new narrator();
     n->model = model; n->lctx = lctx; n->mctx = mctx;
+    llama_set_abort_callback(lctx, [](void * data) {
+        return static_cast<narrator *>(data)->abort_flag.load();
+    }, n);
     n->vocab = llama_model_get_vocab(model);
     n->n_threads = nThreads;
     n->lfm3 = lfm3Prompt;
@@ -199,11 +207,17 @@ Java_com_mattmacosko_realtimeaicam_narrator_NarratorNative_nativeDescribe(
         return env->NewStringUTF("");
     }
 
+    if (n->abort_flag.load()) {
+        mtmd_input_chunks_free(chunks);
+        mtmd_bitmap_free(wrapper.bitmap);
+        return env->NewStringUTF("");
+    }
     llama_pos n_past = 0;
     int32_t rc = mtmd_helper_eval_chunks(n->mctx, n->lctx, chunks, 0, 0,
                                          512, /* logits_last */ true, &n_past);
     mtmd_input_chunks_free(chunks);
     mtmd_bitmap_free(wrapper.bitmap);
+    if (n->abort_flag.load()) { LOGI("describe stopped"); return env->NewStringUTF(""); }
     if (rc != 0) { LOGE("eval failed (%d)", rc); return env->NewStringUTF(""); }
     n->last_encode_ms = now_ms() - t_start;
     n->last_prompt_tokens = (int) n_past;
@@ -216,6 +230,7 @@ Java_com_mattmacosko_realtimeaicam_narrator_NarratorNative_nativeDescribe(
     std::string out;
     llama_batch batch = llama_batch_init(1, 0, 1);
     for (int i = 0; i < maxTokens; ++i) {
+        if (n->abort_flag.load()) { out.clear(); break; }
         llama_token tok = llama_sampler_sample(smpl, n->lctx, -1);
         if (i == 0) n->last_ttft_ms = now_ms() - t_start;
         if (llama_vocab_is_eog(n->vocab, tok)) break;
@@ -261,6 +276,13 @@ Java_com_mattmacosko_realtimeaicam_narrator_NarratorNative_nativeLastStats(
              (long long) n->last_ttft_ms, (long long) n->last_total_ms, (long long) n->last_encode_ms,
              n->last_prompt_tokens, n->last_gen_tokens);
     return env->NewStringUTF(buf);
+}
+
+JNIEXPORT void JNICALL
+Java_com_mattmacosko_realtimeaicam_narrator_NarratorNative_nativeSetAbort(
+        JNIEnv *, jobject, jlong handle, jboolean abort) {
+    auto * n = reinterpret_cast<narrator *>(handle);
+    if (n) n->abort_flag.store(abort == JNI_TRUE);
 }
 
 JNIEXPORT void JNICALL

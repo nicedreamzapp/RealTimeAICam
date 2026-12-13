@@ -139,7 +139,26 @@ object ModelPicker {
 
     fun manualLevel(context: Context): ModelLevel? = ModelLevel.fromKey(prefs(context).getString(CHOICE, "auto"))
     fun setManualLevel(context: Context, level: ModelLevel?) =
-        prefs(context).edit().putString(CHOICE, level?.key ?: "auto").apply()
+        prefs(context).edit().putString(CHOICE, level?.key ?: "auto").remove(FALLBACK_SAID).apply()
+
+    private const val FALLBACK_SAID = "fallback_said"
+
+    /**
+     * "Using Clear, the model on this phone.": said once when the level the person picked is
+     * not on the phone and another one answers instead (nothing waits for a download). Null
+     * when the pick is here, or this same swap was already said.
+     */
+    fun fallbackLine(context: Context, kind: PhotoKind): String? {
+        val picked = manualLevel(context) ?: return null
+        if (picked.isInstalled(context)) return null
+        val used = level(context, kind)
+        if (used == picked) return null
+        // Once per picked level: switching which one fills in doesn't repeat it.
+        val said = picked.key
+        if (prefs(context).getString(FALLBACK_SAID, null) == said) return null
+        prefs(context).edit().putString(FALLBACK_SAID, said).apply()
+        return AppLang.str(R.string.e_models_using_instead, used.title)
+    }
 
     fun removed(context: Context): Set<ModelLevel> =
         prefs(context).getStringSet(REMOVED, emptySet()).orEmpty().mapNotNull { ModelLevel.fromKey(it) }.toSet()
@@ -147,6 +166,15 @@ object ModelPicker {
         prefs(context).edit().putStringSet(REMOVED, removed(context).map { it.key }.toSet() + level.key).apply()
     fun clearRemoved(context: Context, level: ModelLevel) =
         prefs(context).edit().putStringSet(REMOVED, removed(context).map { it.key }.toSet() - level.key).apply()
+
+    /** Levels the person said yes to downloading (only these resume after a cut-off). */
+    fun approved(context: Context): Set<ModelLevel> =
+        prefs(context).getStringSet(APPROVED, emptySet()).orEmpty().mapNotNull { ModelLevel.fromKey(it) }.toSet()
+    fun markApproved(context: Context, level: ModelLevel) =
+        prefs(context).edit().putStringSet(APPROVED, approved(context).map { it.key }.toSet() + level.key).apply()
+    fun clearApproved(context: Context, level: ModelLevel) =
+        prefs(context).edit().putStringSet(APPROVED, approved(context).map { it.key }.toSet() - level.key).apply()
+    private const val APPROVED = "approved"
 
     fun pendingLevel(context: Context): ModelLevel? = ModelLevel.fromKey(prefs(context).getString(PENDING, null))
     fun setPending(context: Context, level: ModelLevel?) =

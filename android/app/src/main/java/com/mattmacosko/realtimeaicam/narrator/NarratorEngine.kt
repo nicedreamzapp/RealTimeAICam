@@ -15,7 +15,43 @@ import java.io.File
  */
 class NarratorEngine private constructor(private val appContext: Context) {
 
-    private var handle: Long = 0L
+    /**
+     * The native handle. Swapped (load, release) and touched by [stop] only under [ctl], a
+     * small lock never held for long, so a stop can't reach a handle being freed.
+     */
+    @Volatile private var handle: Long = 0L
+    private val ctl = Any()
+
+    /** Who is running passes right now (see [runFor]); only they can stop them. Under [ctl]. */
+    private var owner: Any? = null
+    @Volatile private var stopRequested = false
+
+    /** Sets or clears the native stop on the current handle. Call under [ctl]. */
+    private fun pushAbort(abort: Boolean) {
+        handle.takeIf { it != 0L }?.let { NarratorNative.nativeSetAbort(it, abort) }
+    }
+
+    /**
+     * Runs [block] holding the engine, as [who]: [stop] with the same [who] then ends the pass
+     * that is running (and makes any further pass return "" at once) instead of letting a
+     * picture nobody is waiting for keep the phone busy for minutes.
+     */
+    fun <T> runFor(who: Any, block: () -> T): T = synchronized(this) {
+        // Flags cleared before the new owner is set, so an old stop can't land on it.
+        synchronized(ctl) { stopRequested = false; pushAbort(false); owner = who }
+        try {
+            block()
+        } finally {
+            synchronized(ctl) { owner = null; stopRequested = false; pushAbort(false) }
+        }
+    }
+
+    /** Stops [who]'s passes (not anyone else's). Safe from any thread, never waits long. */
+    fun stop(who: Any) = synchronized(ctl) {
+        if (owner !== who) return@synchronized
+        stopRequested = true
+        pushAbort(true)
+    }
 
     /** The level the next load uses (1.24 model picker), and the one loaded now. */
     @Volatile private var wanted: ModelLevel = ModelLevel.BALANCED
@@ -43,19 +79,26 @@ class NarratorEngine private constructor(private val appContext: Context) {
     }
 
     /**
-     * Picks the level for the next answers. Lets go of a different level first so
-     * two models never sit in memory together.
+     * Picks the level for the next answers. Holds the engine, so it never switches the level
+     * under another caller's pass (call it off the main thread); the next load lets go of a
+     * different level first, so two models never sit in memory together.
      */
     @Synchronized
     fun select(level: ModelLevel) {
         wanted = level
-        if (handle != 0L && loadedLevel != level) release()
     }
 
     val isAvailable: Boolean get() = handle != 0L
 
+    /** 64-bit and Android 9 or newer: the only phones the model can run on at all. */
+    val isSupportedPhone: Boolean get() = supportedDevice()
+
     /** Whether the weights are on this phone at all, without loading them. */
     fun hasModel(): Boolean = supportedDevice() && modelDirectory() != null
+
+    /** Any model at all this phone can answer with: the built-in one or a downloaded level. */
+    fun hasAnyModel(): Boolean = hasModel() ||
+        (supportedDevice() && ModelLevel.entries.any { !it.isBundled && it.isInstalled(appContext) })
 
     /**
      * On-phone test only: when on, every describe call appends its native
@@ -67,7 +110,9 @@ class NarratorEngine private constructor(private val appContext: Context) {
     /** Blocking: loads ~735 MB off storage. Call from a background thread. */
     @Synchronized
     fun ensureLoaded(): Boolean {
-        if (handle != 0L) return true
+        if (handle != 0L && loadedLevel == wanted) return true
+        // A different level was selected since: free this one before loading that one.
+        if (handle != 0L) release()
         if (!supportedDevice()) return false
         if (!NarratorNative.load()) return false
 
@@ -77,7 +122,14 @@ class NarratorEngine private constructor(private val appContext: Context) {
             Log.w(TAG, "${wanted.key} would not load; falling back to balanced")
             wanted = ModelLevel.BALANCED
         }
-        return load(ModelLevel.BALANCED)
+        if (load(ModelLevel.BALANCED)) return true
+        // No built-in model (a sideloaded build without the pack): any downloaded level will
+        // do, best first, rather than no answer at all.
+        for (level in ModelLevel.entries) {
+            if (level.isBundled || !level.isInstalled(appContext)) continue
+            if (load(level)) { wanted = level; return true }
+        }
+        return false
     }
 
     private fun load(level: ModelLevel): Boolean {
@@ -99,9 +151,14 @@ class NarratorEngine private constructor(private val appContext: Context) {
         val useGpu = !marker.exists()
         if (!useGpu) Log.w(TAG, "a previous GPU attempt never finished; staying on the CPU")
         if (useGpu) marker.writeText("trying")
-        handle = NarratorNative.nativeInit(model.absolutePath, mmproj.absolutePath, threads, useGpu,
+        val made = NarratorNative.nativeInit(model.absolutePath, mmproj.absolutePath, threads, useGpu,
             level.usesLfm3Prompt)
-        loadedLevel = if (handle != 0L) level else null
+        synchronized(ctl) {
+            handle = made
+            // A stop asked for while this loaded applies to it at once.
+            if (stopRequested) pushAbort(true)
+        }
+        loadedLevel = if (made != 0L) level else null
         // We came back at all, so the driver did not take the process down;
         // a plain failure is reported by the return value, not the marker.
         marker.delete()
@@ -116,30 +173,38 @@ class NarratorEngine private constructor(private val appContext: Context) {
      */
     @JvmOverloads
     @Synchronized
-    fun describe(photo: File, question: String, system: String = NarratorPrompt.SYSTEM): String {
+    fun describe(photo: File, question: String, system: String = NarratorPrompt.SYSTEM, maxTokens: Int = MAX_TOKENS): String {
         lastHitTokenLimit = false
+        if (stopRequested) return ""
         if (!ensureLoaded()) return ""
-        val first = describeOnce(photo, question, system)
-        if (first.isNotBlank()) return first
+        // A load may have just made the handle: carry a stop asked for meanwhile over to it.
+        if (stopRequested) return ""
+        val first = describeOnce(photo, question, system, maxTokens)
+        if (first.isNotBlank() || stopRequested) return first
         // Empty means the native side failed (a model answer is never empty):
         // drop the engine, load it fresh and try once more. Callers speak a
         // fallback sentence if this is still empty, never silence.
         Log.w(TAG, "empty answer, reloading the engine once")
         release()
         if (!ensureLoaded()) return ""
-        return describeOnce(photo, question, system)
+        if (stopRequested) return ""
+        return describeOnce(photo, question, system, maxTokens)
     }
 
-    private fun describeOnce(photo: File, question: String, system: String): String {
+    private fun describeOnce(photo: File, question: String, system: String, maxTokens: Int = MAX_TOKENS): String {
         lastHitTokenLimit = false
         return try {
             NarratorNative.nativeDescribe(
                 handle, photo.absolutePath,
-                system, question, MAX_TOKENS,
+                system, question, maxTokens,
             ).also {
                 val stats = NarratorNative.nativeLastStats(handle)
-                lastPassSeconds = (stats.split(",").getOrNull(1)?.toDoubleOrNull() ?: 0.0) / 1000
-                lastHitTokenLimit = hitLimit(stats, MAX_TOKENS)
+                // Counted as a 120-token answer, as before 1.29: a longer description is not a slower phone,
+                // so Automatic never drops a level because Sharp now says more.
+                val f = stats.split(",").map { it.trim().toDoubleOrNull() ?: 0.0 }
+                val ttft = f.getOrElse(0) { 0.0 }; val total = f.getOrElse(1) { 0.0 }; val gen = f.getOrElse(4) { 0.0 }
+                lastPassSeconds = (ttft + (total - ttft) * minOf(1.0, 120.0 / maxOf(gen, 1.0))) / 1000
+                lastHitTokenLimit = hitLimit(stats, maxTokens)
                 if (recordStats) statsLog.add(stats)
             }
         } catch (t: Throwable) {
@@ -150,11 +215,12 @@ class NarratorEngine private constructor(private val appContext: Context) {
 
     @Synchronized
     fun release() {
-        if (handle != 0L) {
-            NarratorNative.nativeFree(handle)
-            handle = 0L
-            loadedLevel = null
+        // The handle is taken out under the small lock (a stop can no longer reach it), then
+        // freed outside it, so a stop from the main thread never waits on GPU teardown.
+        val old = synchronized(ctl) {
+            handle.also { handle = 0L; loadedLevel = null }
         }
+        if (old != 0L) NarratorNative.nativeFree(old)
     }
 
     /**
@@ -236,7 +302,8 @@ class NarratorEngine private constructor(private val appContext: Context) {
             "narrator-Q4_K_M.gguf", "narrator-mmproj-f16.gguf",
             "narrator-Q4_K_M.gguf.part", "narrator-mmproj-f16.gguf.part",
         )
-        private const val MAX_TOKENS = 120
+        /** 300 since 1.29: Sharp and Clear describe in more detail, and 120 cut long answers off (AppleVis 11/11). */
+        private const val MAX_TOKENS = 300
 
         /** From "ttftMs,totalMs,encodeMs,promptTokens,genTokens": the answer ran into [maxTokens]. */
         fun hitLimit(stats: String, maxTokens: Int): Boolean =
