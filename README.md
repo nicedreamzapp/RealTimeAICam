@@ -35,7 +35,7 @@ This is a no-holds-barred app for blind and low-vision people, and it keeps gett
 
 **The smartest model your phone can run fast (live in iPhone 1.4.3 and Android 1.29).** On first launch the app runs a short speed check and picks the most accurate of four levels it can run in time: **Sharp** for the newest phones, **Clear** for recent ones, **Balanced** for most phones, and **Quick** for older and budget phones. Every phone works, and newer phones get more detail. You can switch levels any time in settings.
 
-**Accuracy first when it matters (coming).** Medicine, money, mail and labels always get the most careful model your phone can run, even if it takes a little longer. Looking around a room stays quick.
+**Accuracy first when it matters.** Medicine, money, mail and labels always get the most careful model your phone can run, even if it takes a little longer. Looking around a room stays quick.
 
 **Live Room Mode (in the works).** Hold the phone up and it describes the room, remembers what it already told you, and only speaks up when something new shows up or something needs your attention. [Read the plan](roadmap/live-room-mode.md).
 
