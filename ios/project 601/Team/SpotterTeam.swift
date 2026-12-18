@@ -112,17 +112,12 @@ final class SpotterTeam: @unchecked Sendable {
 
     private func check(_ pb: CVPixelBuffer, isPortrait: Bool, generation gen: Int) {
         let started = Self.now()
-        // When the frame's shape doesn't match the phone's orientation, the 601 turns it before looking and maps its
-        // boxes back with its own arithmetic, which is not a plain quarter turn. Our boxes could not be compared
-        // with its boxes on such a frame, so the team sits it out (the camera normally hands over upright frames).
-        if TeamGeometry.needsQuarterTurn(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb),
-                                         isPortrait: isPortrait) {
-            lock.lock(); let current = gen == generation; if current { tracker.reset() }; lock.unlock()
-            if current { publish([], generation: gen) }
-            TeamLog.log(["event": "turned_frame_skipped"])
-            return
-        }
-        let orientation: CGImagePropertyOrientation = .up
+        // Every way the phone is held: look at the same picture the 601 looks at (FrameSpace). When the 601 turns
+        // the frame a quarter clockwise, so do we (`.right`), so both sets of boxes share one space and the crop
+        // the describer sees is the right way up.
+        let turned = FrameSpace.needsQuarterTurn(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb),
+                                                 isPortrait: isPortrait)
+        let orientation: CGImagePropertyOrientation = turned ? .right : .up
         let request = VNGenerateObjectnessBasedSaliencyImageRequest()
         let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: orientation, options: [:])
         guard (try? handler.perform([request])) != nil,
@@ -143,7 +138,7 @@ final class SpotterTeam: @unchecked Sendable {
         if let ask { planner.began(ask.id); tracker.markAsked(ask.id); usedDescriber = true }
         lock.unlock()
 
-        TeamLog.log(["event": "check", "salient": salient.count, "unknown": candidates.count, "tracks": tracks.count,
+        TeamLog.log(["event": "check", "turned": turned, "salient": salient.count, "unknown": candidates.count, "tracks": tracks.count,
                      "stable": stable.count, "spotter": spotter.count, "ms": Int(saliencyMs.rounded())])
         publish(stable, generation: gen)
 
@@ -257,7 +252,11 @@ enum TeamLog {
     static var folder: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("team", isDirectory: true)
     }
-    static var enabled: Bool { ProcessInfo.processInfo.arguments.contains("-teamLog") }
+    /// On by default in Debug builds (so a dev build opened from its icon still records), off with `-teamLogOff`.
+    /// Release builds have no log at all.
+    static let enabled: Bool = !ProcessInfo.processInfo.arguments.contains("-teamLogOff")
+    /// The log is started over (the old one kept as log.1.jsonl) when it passes this size.
+    static let maxBytes: UInt64 = 5_000_000
     static var proofWanted: Bool { ProcessInfo.processInfo.arguments.contains("-teamProof") }
 
     static func log(_ o: [String: Any]) {
@@ -269,6 +268,11 @@ enum TeamLog {
         lock.lock(); defer { lock.unlock() }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let url = folder.appendingPathComponent("log.jsonl")
+        if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? UInt64, size > maxBytes {
+            let old = folder.appendingPathComponent("log.1.jsonl")
+            try? FileManager.default.removeItem(at: old)
+            try? FileManager.default.moveItem(at: url, to: old)
+        }
         let bytes = Data((line + "\n").utf8)
         if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(bytes); try? h.close() } else { try? bytes.write(to: url) }
     }

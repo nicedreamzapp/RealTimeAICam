@@ -65,10 +65,9 @@ enum TeamGeometry {
         return r.insetBy(dx: -dx, dy: -dy).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
     }
 
-    /// Same rule as MetalImageResizer.resize: the 601 sees the frame turned a quarter clockwise when the
-    /// buffer's shape does not match the phone's orientation, and its boxes are in that turned space.
+    /// See FrameSpace.needsQuarterTurn.
     static func needsQuarterTurn(width: Int, height: Int, isPortrait: Bool) -> Bool {
-        (isPortrait && width > height) || (!isPortrait && height > width)
+        FrameSpace.needsQuarterTurn(width: width, height: height, isPortrait: isPortrait)
     }
 
     /// Vision's boxes have their origin at the bottom left; ours at the top left.

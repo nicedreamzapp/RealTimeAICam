@@ -332,22 +332,12 @@ final class YOLOv8Processor: ObservableObject, @unchecked Sendable {
             let orig_x = orig_center_x - orig_w / 2
             let orig_y = orig_center_y - orig_h / 2
 
-            let norm_x: Float
-            let norm_y: Float
-            let norm_w: Float
-            let norm_h: Float
-
-            if wasRotated {
-                norm_x = 1.0 - (orig_y / Float(originalHeight))
-                norm_y = orig_x / Float(originalWidth)
-                norm_w = orig_h / Float(originalHeight)
-                norm_h = orig_w / Float(originalWidth)
-            } else {
-                norm_x = orig_x / Float(originalWidth)
-                norm_y = orig_y / Float(originalHeight)
-                norm_w = orig_w / Float(originalWidth)
-                norm_h = orig_h / Float(originalHeight)
-            }
+            // Normalised to the picture the model looked at (FrameSpace). Unchanged for upright frames; a frame
+            // the resizer turned a quarter clockwise used to be divided by the wrong sides, which put sideways
+            // boxes in the wrong place (12/18, found while making the team work sideways).
+            let (norm_x, norm_y, norm_w, norm_h) = FrameSpace.normalized(
+                x: orig_x, y: orig_y, w: orig_w, h: orig_h,
+                bufferWidth: originalWidth, bufferHeight: originalHeight, turned: wasRotated)
 
             guard norm_w > 0.005, norm_h > 0.005 else { continue }
 

@@ -96,8 +96,10 @@ class MetalImageResizer {
                 return;
             }
 
-            // Rotate 90 degrees clockwise: new_x = old_y, new_y = width - old_x - 1
-            uint2 inCoord = uint2(gid.y, inTexture.get_width() - gid.x - 1);
+            // Rotate 90 degrees clockwise: the output pixel (x, y) is the input pixel (y, inHeight - 1 - x).
+            // It used the input's width there until 12/18, which read outside a landscape frame for most of the
+            // picture, so a turned frame was mostly blank to the 601.
+            uint2 inCoord = uint2(gid.y, inTexture.get_height() - gid.x - 1);
 
             float4 color = inTexture.read(inCoord);
             // Keep BGRA format for now
