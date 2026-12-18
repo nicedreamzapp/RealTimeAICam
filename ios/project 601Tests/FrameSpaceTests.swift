@@ -44,8 +44,8 @@ struct FrameSpaceTests {
             (.landscapeLeft, 1080, 1920, true),
         ]
         for (o, w, h, turned) in cases {
-            #expect(FrameSpace.needsQuarterTurn(width: w, height: h, isPortrait: o.isPortrait) == turned, "\(o.rawValue) \(w)x\(h)")
-            #expect(TeamGeometry.needsQuarterTurn(width: w, height: h, isPortrait: o.isPortrait) == turned)
+            #expect(FrameSpace.needsQuarterTurn(width: w, height: h, isPortrait: Self.appIsPortrait(o)) == turned, "\(o.rawValue) \(w)x\(h)")
+            #expect(TeamGeometry.needsQuarterTurn(width: w, height: h, isPortrait: Self.appIsPortrait(o)) == turned)
         }
     }
 
@@ -100,6 +100,11 @@ struct FrameSpaceTests {
     }
 
     // MARK: - Helpers
+
+    /// CameraViewModel's own rule (its UIDeviceOrientation extension): flat or unknown counts as portrait.
+    static func appIsPortrait(_ o: UIDeviceOrientation) -> Bool {
+        o == .portrait || o == .portraitUpsideDown || !o.isValidInterfaceOrientation
+    }
 
     private func close(_ a: CGRect, _ b: CGRect, _ tol: CGFloat = 1e-9) -> Bool {
         abs(a.minX - b.minX) <= tol && abs(a.minY - b.minY) <= tol && abs(a.width - b.width) <= tol && abs(a.height - b.height) <= tol
