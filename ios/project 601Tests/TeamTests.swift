@@ -158,6 +158,47 @@ struct UnknownTrackerTests {
         #expect(t.tracks.count == 1)             // still tracked, so it is never asked again
     }
 
+    @Test func aThingThatFlickersBackKeepsItsAnswerAndIsNotAskedAgain() {
+        var t = UnknownTracker()
+        for _ in 0 ..< 3 { t.update(with: [box]) }
+        t.setName("cabinet", for: t.tracks[0].id)
+        for _ in 0 ..< 5 { t.update(with: []) }                 // gone long enough to be dropped
+        #expect(t.tracks.isEmpty)
+        let jittered = CGRect(x: 0.42, y: 0.31, width: 0.15, height: 0.22)
+        for _ in 0 ..< 3 { t.update(with: [jittered]) }         // back, smaller box, new ID
+        let back = try! #require(t.tracks.first)
+        #expect(back.name == "cabinet" && back.asked && back.answered)
+        let p = TeamAskPlanner()
+        #expect(p.next(now: 100, tracks: t.tracks, isStable: { t.isStable($0) }) == nil)
+    }
+
+    @Test func anUnsureAnswerIsRememberedToo() {
+        var t = UnknownTracker()
+        for _ in 0 ..< 3 { t.update(with: [box]) }
+        t.setName(nil, for: t.tracks[0].id)
+        for _ in 0 ..< 5 { t.update(with: []) }
+        for _ in 0 ..< 3 { t.update(with: [box]) }
+        #expect(t.tracks.first?.answered == true && t.visible().isEmpty)
+    }
+
+    @Test func anAnswerIsForgottenAfterAWhile() {
+        var t = UnknownTracker()
+        t.rememberChecks = 10
+        for _ in 0 ..< 3 { t.update(with: [box]) }
+        t.setName("cabinet", for: t.tracks[0].id)
+        for _ in 0 ..< 20 { t.update(with: []) }
+        t.update(with: [box])
+        #expect(t.tracks.first?.asked == false)
+    }
+
+    @Test func somethingElseElsewhereIsStillAsked() {
+        var t = UnknownTracker()
+        for _ in 0 ..< 3 { t.update(with: [box]) }
+        t.setName("cabinet", for: t.tracks[0].id)
+        t.update(with: [box, CGRect(x: 0.0, y: 0.7, width: 0.2, height: 0.2)])
+        #expect(t.tracks.last?.asked == false)
+    }
+
     @Test func dropWhenThe601CanNameIt() {
         var t = UnknownTracker()
         t.update(with: [box])

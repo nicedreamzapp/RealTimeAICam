@@ -98,10 +98,26 @@ struct UnknownTracker {
     /// Dropped after this many checks in a row without it.
     var maxMisses = 3
     var smoothing: CGFloat = 0.5
+    /// How many checks (about 3 a second) an answer is remembered after its thing left the frame.
+    var rememberChecks = 180
 
     private(set) var tracks: [Track] = []
+    /// Answers for things that just left: saliency flickers, and a thing that drops out for a moment comes back
+    /// as a new track. It takes the old answer (a name or "unsure") instead of being asked again.
+    private(set) var recent: [(rect: CGRect, name: String?, check: Int)] = []
+    private var checkCount = 0
 
-    mutating func reset() { tracks = [] }
+    mutating func reset() { tracks = []; recent = []; checkCount = 0 }
+
+    /// An answer already given for a thing in the same place (a live track or one that just left).
+    private func knownAnswer(for b: CGRect) -> (found: Bool, name: String?) {
+        func same(_ r: CGRect) -> Bool {
+            TeamGeometry.iou(r, b) >= 0.2 || TeamGeometry.covered(b, by: r) >= 0.5 || TeamGeometry.covered(r, by: b) >= 0.5
+        }
+        if let t = tracks.first(where: { $0.answered && same($0.rect) }) { return (true, t.name) }
+        if let r = recent.last(where: { same($0.rect) }) { return (true, r.name) }
+        return (false, nil)
+    }
 
     /// One saliency check's unknown boxes. Returns the tracks after the update.
     @discardableResult
@@ -126,8 +142,16 @@ struct UnknownTracker {
                 tracks[i].hits = 0
             }
         }
+        checkCount += 1
+        for t in tracks where t.misses > maxMisses && t.answered { recent.append((t.rect, t.name, checkCount)) }
+        recent.removeAll { checkCount - $0.check > rememberChecks }
         tracks.removeAll { $0.misses > maxMisses }
-        for b in unmatched { tracks.append(Track(id: UUID(), rect: b, hits: 1, misses: 0, confirmed: stableHits <= 1)) }
+        for b in unmatched {
+            var t = Track(id: UUID(), rect: b, hits: 1, misses: 0, confirmed: stableHits <= 1)
+            let known = knownAnswer(for: b)
+            if known.found { t.asked = true; t.answered = true; t.name = known.name }
+            tracks.append(t)
+        }
         return tracks
     }
 
