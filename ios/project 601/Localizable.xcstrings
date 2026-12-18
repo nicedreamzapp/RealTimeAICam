@@ -6259,6 +6259,94 @@
           }
         }
       }
+    },
+    "Save new objects to teach the camera" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Guardar objetos nuevos para enseñar a la cámara"
+          }
+        }
+      }
+    },
+    "When on, each time the vision model names something the object camera did not know, that picture and its name are kept on this phone" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Si está activado, cada vez que el modelo de visión nombra algo que la cámara de objetos no conocía, esa foto y su nombre se guardan en este teléfono"
+          }
+        }
+      }
+    },
+    "When the vision model names something the object camera did not know, keep that picture and its name on this phone, so a future update can teach the camera. Off unless you turn it on. Nothing is uploaded." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cuando el modelo de visión nombra algo que la cámara de objetos no conocía, guarda esa foto y su nombre en este teléfono, para que una futura actualización pueda enseñar a la cámara. Desactivado salvo que lo actives. No se sube nada."
+          }
+        }
+      }
+    },
+    "1 picture saved" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 foto guardada"
+          }
+        }
+      }
+    },
+    "%ld pictures saved" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%ld fotos guardadas"
+          }
+        }
+      }
+    },
+    "Share saved pictures" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compartir fotos guardadas"
+          }
+        }
+      }
+    },
+    "Delete saved pictures" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Borrar fotos guardadas"
+          }
+        }
+      }
+    },
+    "Delete saved pictures?" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Borrar las fotos guardadas?"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

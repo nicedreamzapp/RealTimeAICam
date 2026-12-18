@@ -128,6 +128,12 @@ struct ContentView: View {
             } else {
                 mode = .home
             }
+            #if DEBUG
+            // On-phone test of the team: `-rtcamOpenObjectDetection` opens Object Detection at launch.
+            if ProcessInfo.processInfo.arguments.contains("-rtcamOpenObjectDetection") {
+                DispatchQueue.main.async { switchToMode(.objectDetection) }
+            }
+            #endif
         }
         .onReceive(shortcutRouter.$pendingMode) { requested in
             guard requested != nil else { return }

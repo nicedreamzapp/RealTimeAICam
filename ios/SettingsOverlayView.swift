@@ -264,6 +264,7 @@ struct SettingsOverlayView: View {
 
                         YourLanguageCard()
                         ModelsCardView()
+                        TeachingExamplesCard()
                         LiveCamSettingsCard()
                         PrivacyCardView()
                         CreditsCardView()

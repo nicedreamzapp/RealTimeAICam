@@ -303,6 +303,25 @@ actor OnDeviceVisionNarrator {
         }.value
     }
 
+    /// The team's "what's this?" (Matt 12/18): one crop the 601 has no name for, answered in a few words. Uses
+    /// the level already loaded (else the one picked for scenes), a short answer and no retries for refusals:
+    /// an unsure answer just means silence. Nil when there is no model or it failed.
+    func nameObject(_ crop: CGImage, longSide: CGFloat = 384) async -> (answer: String, seconds: Double, level: String)? {
+        guard !unavailable else { return nil }
+        guard let image = Self.downscaled(UIImage(cgImage: crop), longSide: longSide) else { return nil }
+        do {
+            let model = try await loaded(engine?.level ?? ModelPicker.level(for: .scene))
+            let started = Date()
+            let answer = try await run(model, system: DescriberAnswer.system, question: DescriberAnswer.question,
+                                       image: image, maxTokens: 10, wholeSentences: false)
+            return (answer, Date().timeIntervalSince(started), model.level.rawValue)
+        } catch {
+            if case VisionNarratorError.noModelInBundle = error { return nil }
+            engine = nil
+            return nil
+        }
+    }
+
     /// Live Cam is opening and loads the same level with its own context: let
     /// go of this one first, so two copies of the model never sit in memory.
     /// The next What's this? loads it again.

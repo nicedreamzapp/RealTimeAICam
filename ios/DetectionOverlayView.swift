@@ -45,12 +45,14 @@ struct DetectionOverlayView: View {
                         isPortrait: isPortrait
                     )
 
-                    // Draw bounding box with animation
+                    // Draw bounding box with animation. A thing the 601 has no name for yet is a dashed
+                    // white outline while the describer is asked about it (the team, 12/18).
                     RoundedRectangle(cornerRadius: 12)
-                        .fill(objectColor(object.id.uuidString).opacity(0.15))
+                        .fill(object.source == .unknown ? Color.clear : objectColor(object.id.uuidString).opacity(0.15))
                         .overlay(
                             RoundedRectangle(cornerRadius: 12)
-                                .stroke(objectColor(object.id.uuidString).opacity(0.5), lineWidth: 2)
+                                .stroke(object.source == .unknown ? Color.white.opacity(0.7) : objectColor(object.id.uuidString).opacity(0.5),
+                                        style: StrokeStyle(lineWidth: 2, dash: object.source == .unknown ? [6, 5] : []))
                         )
                         .frame(width: displayRect.width, height: displayRect.height)
                         .position(x: displayRect.midX, y: displayRect.midY)
@@ -97,7 +99,9 @@ struct DetectionOverlayView: View {
         if detectedObjects.isEmpty { return L("Nothing detected yet") }
         // In Your language once its object names are built, the same names the voice says.
         let cache = ObjectLabelCache.shared
-        return Set(detectedObjects.map { cache.name(for: $0.className) ?? $0.className.lowercased() })
+        let named = detectedObjects.filter { $0.source != .unknown }
+        if named.isEmpty { return L("Nothing detected yet") }
+        return Set(named.map { cache.name(for: $0.className) ?? $0.className.lowercased() })
             .sorted()
             .joined(separator: ", ")
     }
@@ -210,9 +214,11 @@ struct DetectionOverlayView: View {
 
     // UPDATED: Enhanced label with position info when LiDAR is active
     private func buildEnhancedLabel(for detection: YOLODetection) -> String {
+        // The team's boxes: "?" while unknown, the describer's name (no percent: it has no score) once named.
+        if detection.source == .unknown { return "?" }
         let confidence = Int((detection.score * 100).rounded())
         let name = ObjectLabelCache.shared.name(for: detection.className) ?? detection.className.lowercased()
-        var label = "\(name) \(confidence)%"
+        var label = detection.source == .describer ? name : "\(name) \(confidence)%"
 
         // Add LiDAR info only when enabled and running
         if LiDARManager.shared.isEnabled, LiDARManager.shared.isRunning {

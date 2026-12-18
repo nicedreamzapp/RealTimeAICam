@@ -167,7 +167,8 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         }
     }
 
-    var detectedObjectCount: Int { detections.count }
+    /// Named things in view: the 601's and the describer's. A box still waiting for a name is not counted.
+    var detectedObjectCount: Int { detections.filter { $0.source != .unknown }.count }
 
     // Speech properties (delegated to SpeechManager)
     var isSpeechEnabled: Bool {
@@ -269,6 +270,21 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     // Added depth capture properties
     private var depthDataOutput: AVCaptureDepthDataOutput?
     private var depthDelegate: AVCaptureDepthDataOutputDelegate?
+
+    // MARK: - The team (Matt 12/18)
+
+    // The 601 spotter runs exactly as before; the team (SpotterTeam) looks at a few frames a second beside it
+    // and asks the vision model to name what the 601 has no name for. Its boxes are drawn and spoken with the
+    // 601's, but never fed back into the 601's tracker.
+    private let teamLock = NSLock()
+    private var team: SpotterTeam?
+    private var teamCheckedAt: CFTimeInterval = 0
+    /// Main thread: the spotter's latest boxes and the team's, merged into `detections`.
+    private var spotterDetections: [YOLODetection] = []
+    private var teamDetections: [YOLODetection] = []
+    #if DEBUG
+    private var fpsLoggedAt: CFTimeInterval = 0
+    #endif
 
     // MARK: - Initialization
 
@@ -684,6 +700,7 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
             return
         }
         Self.tearDown(session)
+        resetTeam()
         DispatchQueue.main.async { [weak self] in
             self?.detections = []
         }
@@ -803,6 +820,7 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
 
     func clearDetections() {
         ObjectTracker.shared.reset()
+        resetTeam()
         DispatchQueue.main.async { [weak self] in
             self?.detections = []
         }
@@ -820,6 +838,7 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
 
             if session.isRunning {
                 session.stopRunning()
+                resetTeam()
                 // weak again on the hop back to main — matches clearDetections()
                 // above. Crash on build 26 (Dennis Long, 2026-09-15) landed in
                 // this block.
@@ -869,6 +888,9 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
             latestPixelBuffer = pixelBuffer
             latestIsPortrait = currentOrientation.isPortrait
 
+            // The team takes a frame only when its next check is due; it never waits on, or holds up, the 601.
+            teamIfWanted()?.offer(pixelBuffer, isPortrait: latestIsPortrait)
+
             guard !isProcessing else { return }
 
             processLatestFrame()
@@ -905,7 +927,9 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
                 // keep the last boxes (and the tracker state) so the overlay doesn't flicker.
                 if let results {
                     let smoothedResults = ObjectTracker.shared.update(with: results)
-                    self.detections = smoothedResults
+                    self.spotterDetections = smoothedResults
+                    self.detections = smoothedResults + self.teamDetections
+                    self.currentTeam()?.setSpotter(smoothedResults)
 
                     if self.isLiDAREnabled, !smoothedResults.isEmpty {
                         let pts: [(id: UUID, point: CGPoint)] = smoothedResults.map { det in
@@ -922,8 +946,10 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
                         self.lastDistancesFeet = feetByID
                     }
 
-                    if !smoothedResults.isEmpty {
-                        SpeechManager.shared.processDetectionsForSpeech(smoothedResults, lidarManager: LiDARManager.shared)
+                    // Named unknowns are announced like 601 objects (position, LiDAR feet, per-name cooldown).
+                    let spoken = smoothedResults + self.teamDetections.filter { $0.source == .describer }
+                    if !spoken.isEmpty {
+                        SpeechManager.shared.processDetectionsForSpeech(spoken, lidarManager: LiDARManager.shared)
                     }
                 }
 
@@ -949,6 +975,57 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
             let timeSpan = lastFrameTimestamps.last! - lastFrameTimestamps.first!
             let fps = Double(lastFrameTimestamps.count - 1) / max(timeSpan, 0.001)
             DispatchQueue.main.async { self.framesPerSecond = fps }
+            #if DEBUG
+            if timestamp - fpsLoggedAt >= 2 {
+                fpsLoggedAt = timestamp
+                TeamLog.log(["event": "fps", "spotter_fps": (fps * 10).rounded() / 10, "team": currentTeam() != nil,
+                             "boxes": spotterDetections.count, "team_boxes": teamDetections.count,
+                             "thermal": ProcessInfo.processInfo.thermalState.rawValue])
+            }
+            #endif
+        }
+    }
+
+    // MARK: - The team
+
+    private func currentTeam() -> SpotterTeam? {
+        teamLock.lock(); defer { teamLock.unlock() }
+        return team
+    }
+
+    /// The team for this frame, made or let go as the vision model and object-name language allow (checked every
+    /// few seconds, not every frame). Nil = spotter only, exactly as before.
+    private func teamIfWanted() -> SpotterTeam? {
+        let now = CACurrentMediaTime()
+        teamLock.lock()
+        if now - teamCheckedAt < 3 { defer { teamLock.unlock() }; return team }
+        teamCheckedAt = now
+        teamLock.unlock()
+
+        let wanted = SpotterTeam.isAvailable
+        teamLock.lock(); defer { teamLock.unlock() }
+        if wanted, team == nil {
+            let made = SpotterTeam()
+            made.onUpdate = { [weak self] boxes in self?.teamUpdated(boxes) }
+            team = made
+        } else if !wanted, let old = team {
+            old.stop()
+            team = nil
+        }
+        return team
+    }
+
+    /// Main thread: the team's boxes changed.
+    private func teamUpdated(_ boxes: [YOLODetection]) {
+        teamDetections = boxes
+        detections = spotterDetections + boxes
+    }
+
+    private func resetTeam() {
+        currentTeam()?.reset()
+        DispatchQueue.main.async { [weak self] in
+            self?.teamDetections = []
+            self?.spotterDetections = []
         }
     }
 
@@ -1162,6 +1239,7 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         SpeechManager.shared.stopSpeech()
         SpeechManager.shared.resetSpeechState()
         clearDetections()
+        teamLock.lock(); team?.stop(); team = nil; teamLock.unlock()
 
         yoloProcessor = nil
 
