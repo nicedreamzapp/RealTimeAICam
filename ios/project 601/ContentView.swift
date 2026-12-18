@@ -133,6 +133,11 @@ struct ContentView: View {
             if ProcessInfo.processInfo.arguments.contains("-rtcamOpenObjectDetection") {
                 DispatchQueue.main.async { switchToMode(.objectDetection) }
             }
+            // `-teamDeleteSaved`: wipe saved teaching pictures and the team's debug log after a phone test.
+            if ProcessInfo.processInfo.arguments.contains("-teamDeleteSaved") {
+                TeachingExamples.shared.deleteAll()
+                try? FileManager.default.removeItem(at: TeamLog.folder)
+            }
             #endif
         }
         .onReceive(shortcutRouter.$pendingMode) { requested in
