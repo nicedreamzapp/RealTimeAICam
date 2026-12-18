@@ -701,6 +701,7 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         }
         Self.tearDown(session)
         resetTeam()
+        currentTeam()?.releaseDescriber()
         DispatchQueue.main.async { [weak self] in
             self?.detections = []
         }
@@ -839,6 +840,7 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
             if session.isRunning {
                 session.stopRunning()
                 resetTeam()
+                currentTeam()?.releaseDescriber()
                 // weak again on the hop back to main — matches clearDetections()
                 // above. Crash on build 26 (Dennis Long, 2026-09-15) landed in
                 // this block.

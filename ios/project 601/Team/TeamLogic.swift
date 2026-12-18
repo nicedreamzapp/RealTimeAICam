@@ -30,10 +30,17 @@ enum TeamGeometry {
     }
 
     /// A salient box is "already known" when the 601 has a box on the same thing: they overlap (IoU >= 0.3),
-    /// or a 601 box covers most of it. A small 601 box inside a big salient one (a cup on an unknown
-    /// appliance) does NOT make the big one known.
-    static func isKnown(_ salient: CGRect, spotter: [CGRect], iouLimit: CGFloat = 0.3, coverLimit: CGFloat = 0.6) -> Bool {
-        spotter.contains { iou(salient, $0) >= iouLimit || covered(salient, by: $0) >= coverLimit }
+    /// or a 601 box of about the same size covers most of it. A 601 box much bigger than the salient one (a
+    /// Table, a Countertop, a Person) does NOT hide what sits on the table or in the hand: that is the main
+    /// thing the team is for. And a small 601 box inside a big salient one (a cup on an unknown appliance)
+    /// does not make the big one known either.
+    static func isKnown(_ salient: CGRect, spotter: [CGRect], iouLimit: CGFloat = 0.3, coverLimit: CGFloat = 0.6,
+                        maxAreaRatio: CGFloat = 4) -> Bool {
+        let a = area(salient)
+        return spotter.contains { s in
+            iou(salient, s) >= iouLimit
+                || (covered(salient, by: s) >= coverLimit && area(s) <= a * maxAreaRatio)
+        }
     }
 
     /// Salient boxes worth asking about: not too small to see, not so big they are the whole scene (a wall,
@@ -80,7 +87,9 @@ struct UnknownTracker {
         var hits: Int          // checks in a row it was seen
         var misses: Int        // checks in a row it was not
         var asked = false      // the describer was asked (once, ever, per track)
+        var answered = false   // the describer's answer came back
         var name: String?      // the describer's answer; nil while unknown or when it was unsure
+        var confirmed = false  // reached `stableHits` once; a missed check or two no longer hides it
     }
 
     var matchIoU: CGFloat = 0.3
@@ -111,20 +120,27 @@ struct UnknownTracker {
                                         width: r.width * s + b.width * (1 - s), height: r.height * s + b.height * (1 - s))
                 tracks[i].hits += 1
                 tracks[i].misses = 0
+                if tracks[i].hits >= stableHits { tracks[i].confirmed = true }
             } else {
                 tracks[i].misses += 1
                 tracks[i].hits = 0
             }
         }
         tracks.removeAll { $0.misses > maxMisses }
-        for b in unmatched { tracks.append(Track(id: UUID(), rect: b, hits: 1, misses: 0)) }
+        for b in unmatched { tracks.append(Track(id: UUID(), rect: b, hits: 1, misses: 0, confirmed: stableHits <= 1)) }
         return tracks
     }
 
     /// The thing just went under a 601 box (the spotter can name it after all): forget it.
     mutating func drop(where known: (CGRect) -> Bool) { tracks.removeAll { known($0.rect) } }
 
-    func isStable(_ t: Track) -> Bool { t.hits >= stableHits || (t.name != nil && t.misses == 0) }
+    /// A real thing, not a flicker: seen on `stableHits` checks in a row at some point, and not yet gone
+    /// (`maxMisses`). One missed saliency check does not make a box blink off.
+    func isStable(_ t: Track) -> Bool { t.confirmed || t.hits >= stableHits }
+
+    /// What is drawn and spoken: stable things, except ones the describer was unsure about (no "?" box that
+    /// never gets a name).
+    func visible() -> [Track] { tracks.filter { isStable($0) && !($0.answered && $0.name == nil) } }
 
     mutating func markAsked(_ id: UUID) {
         if let i = tracks.firstIndex(where: { $0.id == id }) { tracks[i].asked = true }
@@ -135,6 +151,7 @@ struct UnknownTracker {
     mutating func setName(_ name: String?, for id: UUID) -> Bool {
         guard let i = tracks.firstIndex(where: { $0.id == id }) else { return false }
         tracks[i].asked = true
+        tracks[i].answered = true
         tracks[i].name = name
         return true
     }
@@ -147,9 +164,13 @@ struct UnknownTracker {
 struct TeamAskPlanner {
     var minGap: TimeInterval = 1.5
     var maxGap: TimeInterval = 8
+    /// After the describer fails (no answer at all), wait this long, doubling each failure in a row up to `maxBackoff`.
+    var firstBackoff: TimeInterval = 30
+    var maxBackoff: TimeInterval = 300
     private(set) var inFlight: UUID?
     private(set) var nextAllowed: TimeInterval = 0
     private(set) var lastAnswerSeconds: TimeInterval?
+    private(set) var failures = 0
 
     /// How long to wait after an answer that took `seconds`: the same again, inside min...max, doubled when hot.
     func gap(afterAnswerTaking seconds: TimeInterval, hot: Bool) -> TimeInterval {
@@ -169,11 +190,25 @@ struct TeamAskPlanner {
 
     mutating func finished(now: TimeInterval, seconds: TimeInterval, hot: Bool) {
         inFlight = nil
+        failures = 0
         lastAnswerSeconds = seconds
         nextAllowed = now + gap(afterAnswerTaking: seconds, hot: hot)
     }
 
-    mutating func reset() { inFlight = nil; nextAllowed = 0; lastAnswerSeconds = nil }
+    /// The describer gave no answer (model missing or failed): try again later, never give up for the session.
+    mutating func failed(now: TimeInterval) {
+        inFlight = nil
+        failures += 1
+        nextAllowed = now + min(maxBackoff, firstBackoff * pow(2, Double(failures - 1)))
+    }
+
+    /// An answer to a question asked before the last reset: the question is over (so the next may start), but
+    /// it says nothing about the current things or the current pace.
+    mutating func finishedStale() { inFlight = nil }
+
+    /// A fresh start (camera paused and resumed, mode left). A question still running keeps `inFlight` set, so a
+    /// new one never runs beside it; it is cleared by `finishedStale()` when that answer lands.
+    mutating func reset() { nextAllowed = 0; lastAnswerSeconds = nil; failures = 0 }
 }
 
 /// The describer's reply turned into a name to say, or nil to stay silent.
@@ -197,9 +232,16 @@ enum DescriberAnswer {
         if let r = s.range(of: "</think>", options: .backwards) { s = String(s[r.upperBound...]) }
         s = s.components(separatedBy: .newlines).first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
         if unsureMarks.contains(where: { s.contains($0) }) { return nil }
-        // "It is a blender." / "Answer: a blender" -> "blender"
-        for lead in ["answer:", "name:", "object:", "it's ", "it is ", "this is ", "that is ", "the object is ", "i see "] {
-            if s.hasPrefix(lead) { s = String(s.dropFirst(lead.count)) }
+        // "It is a blender." / "Answer: a blender" / "Answer: \"It's a blender\"" -> "blender": strip quotes,
+        // spaces and lead-ins again and again until nothing more comes off.
+        let leads = ["answer:", "name:", "object:", "it's ", "it’s ", "it is ", "this is ", "that is ", "the object is ",
+                     "the main object is ", "i see "]
+        let edge = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\"'“”‘’*`"))
+        while true {
+            let before = s
+            s = s.trimmingCharacters(in: edge)
+            for lead in leads where s.hasPrefix(lead) { s = String(s.dropFirst(lead.count)) }
+            if s == before { break }
         }
         s = s.trimmingCharacters(in: CharacterSet.alphanumerics.inverted.subtracting(CharacterSet(charactersIn: "-'")))
         s = s.replacingOccurrences(of: "\"", with: "").replacingOccurrences(of: "*", with: "")

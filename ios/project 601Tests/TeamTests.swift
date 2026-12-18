@@ -19,11 +19,24 @@ struct TeamGeometryTests {
         #expect(TeamGeometry.unknownCandidates(salient: [salient], spotter: [chair]).isEmpty)
     }
 
-    @Test func aSalientBoxMostlyInsideA601BoxIsKnown() {
+    @Test func aSalientBoxMostlyInsideASimilarSized601BoxIsKnown() {
+        let chair = CGRect(x: 0.2, y: 0.2, width: 0.4, height: 0.4)
+        let seat = CGRect(x: 0.25, y: 0.35, width: 0.3, height: 0.15)   // IoU low, covered, chair only ~3.6x bigger
+        #expect(TeamGeometry.iou(seat, chair) < 0.3)
+        #expect(TeamGeometry.isKnown(seat, spotter: [chair]))
+    }
+
+    @Test func aTableDoesNotHideWhatIsOnIt() {
         let table = CGRect(x: 0, y: 0.4, width: 1, height: 0.5)
-        let onTable = CGRect(x: 0.4, y: 0.5, width: 0.1, height: 0.1)   // IoU tiny, but fully covered
-        #expect(TeamGeometry.iou(onTable, table) < 0.3)
-        #expect(TeamGeometry.isKnown(onTable, spotter: [table]))
+        let onTable = CGRect(x: 0.4, y: 0.5, width: 0.1, height: 0.1)   // fully covered, but the table is 50x bigger
+        #expect(!TeamGeometry.isKnown(onTable, spotter: [table]))
+        #expect(TeamGeometry.unknownCandidates(salient: [onTable], spotter: [table]) == [onTable])
+    }
+
+    @Test func aPersonDoesNotHideWhatIsInTheirHand() {
+        let person = CGRect(x: 0.2, y: 0.05, width: 0.6, height: 0.9)
+        let inHand = CGRect(x: 0.55, y: 0.5, width: 0.12, height: 0.12)
+        #expect(!TeamGeometry.isKnown(inHand, spotter: [person]))
     }
 
     @Test func aSmall601BoxInsideABigUnknownDoesNotNameTheBigOne() {
@@ -123,6 +136,28 @@ struct UnknownTrackerTests {
         #expect(!stray)
     }
 
+    @Test func oneMissedCheckDoesNotHideAConfirmedThing() {
+        var t = UnknownTracker()
+        for _ in 0 ..< 3 { t.update(with: [box]) }
+        let id = t.tracks[0].id
+        t.setName("kettle", for: id)
+        t.update(with: [])                       // one saliency miss
+        #expect(t.visible().map(\.id) == [id])
+        t.update(with: [box])
+        #expect(t.visible().first?.name == "kettle")
+    }
+
+    @Test func anUnsureThingIsNotLeftAsAQuestionMark() {
+        var t = UnknownTracker()
+        for _ in 0 ..< 3 { t.update(with: [box]) }
+        let id = t.tracks[0].id
+        t.markAsked(id)
+        #expect(t.visible().count == 1)          // waiting for the answer: "?" shows
+        t.setName(nil, for: id)                  // the describer was unsure
+        #expect(t.visible().isEmpty)
+        #expect(t.tracks.count == 1)             // still tracked, so it is never asked again
+    }
+
     @Test func dropWhenThe601CanNameIt() {
         var t = UnknownTracker()
         t.update(with: [box])
@@ -175,6 +210,36 @@ struct TeamAskPlannerTests {
         #expect(p.next(now: 24, tracks: [a], isStable: always) != nil)
     }
 
+    @Test func aResetWhileAskingNeverLetsTwoQuestionsOverlap() {
+        var p = TeamAskPlanner()
+        let a = stableTrack(CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2))
+        let b = stableTrack(CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.2))
+        p.began(a.id)
+        p.reset()                                                     // camera paused and resumed mid-question
+        #expect(p.next(now: 100, tracks: [b], isStable: always) == nil)
+        p.finishedStale()                                             // the old answer lands and is ignored
+        #expect(p.next(now: 100, tracks: [b], isStable: always)?.id == b.id)
+    }
+
+    @Test func aFailedDescriberIsTriedAgainLaterNotWrittenOff() {
+        var p = TeamAskPlanner()
+        let a = stableTrack(CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2))
+        p.began(UUID())
+        p.failed(now: 0)
+        #expect(p.next(now: 29, tracks: [a], isStable: always) == nil)
+        #expect(p.next(now: 30, tracks: [a], isStable: always) != nil)
+        p.began(UUID())
+        p.failed(now: 30)                                             // second failure in a row: 60 s
+        #expect(p.next(now: 89, tracks: [a], isStable: always) == nil)
+        #expect(p.next(now: 90, tracks: [a], isStable: always) != nil)
+        for i in 0 ..< 10 { p.began(UUID()); p.failed(now: Double(i)) }
+        #expect(p.nextAllowed - 9 == p.maxBackoff)                    // capped
+        p.reset()                                                     // leaving and coming back: right away
+        #expect(p.next(now: 0, tracks: [a], isStable: always) != nil)
+        p.began(UUID()); p.finished(now: 0, seconds: 1, hot: false)
+        #expect(p.failures == 0)
+    }
+
     @Test func gapIsCappedAndDoubledWhenHot() {
         let p = TeamAskPlanner()
         #expect(p.gap(afterAnswerTaking: 30, hot: false) == p.maxGap)
@@ -214,6 +279,10 @@ struct DescriberAnswerTests {
         #expect(DescriberAnswer.name(from: "**Coffee grinder**") == "coffee grinder")
         #expect(DescriberAnswer.name(from: "Answer: the stand mixer") == "stand mixer")
         #expect(DescriberAnswer.name(from: "<think></think>Kettle") == "kettle")
+        #expect(DescriberAnswer.name(from: "Answer: \"It's a blender.\"") == "blender")
+        #expect(DescriberAnswer.name(from: "\"A toaster\"") == "toaster")
+        #expect(DescriberAnswer.name(from: "Answer: It is a rice cooker") == "rice cooker")
+        #expect(DescriberAnswer.name(from: "“Stand mixer”") == "stand mixer")
     }
 
     @Test func unsureMeansSilence() {
@@ -291,5 +360,17 @@ struct TeachingExamplesTests {
         let zip = try #require(store.exportZip())
         let head = try Data(contentsOf: zip).prefix(2)
         #expect(head == Data([0x50, 0x4B]))   // "PK"
+        store.deleteAll()                     // the shared zip goes with the pictures
+        #expect(!FileManager.default.fileExists(atPath: zip.path))
+    }
+
+    @Test func closingTheShareSheetRemovesTheZip() throws {
+        let (store, _, _) = freshStore()
+        store.isEnabled = true
+        _ = store.save(jpeg: jpeg, name: "kettle", box: .zero, level: "balanced")
+        let zip = try #require(store.exportZip())
+        store.removeExport()
+        #expect(!FileManager.default.fileExists(atPath: zip.path))
+        #expect(store.count == 1)
     }
 }

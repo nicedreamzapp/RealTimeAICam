@@ -17,8 +17,8 @@ import Vision
 /// 5. With "Save new objects to teach the camera" on (off by default), the crop and its name are kept on the
 ///    phone (TeachingExamples).
 ///
-/// No vision model, a language other than English for object names, or a model that fails: the team stays out
-/// of the way and Object Detection is exactly the spotter it was.
+/// No vision model or a language other than English for object names: the team stays out of the way and Object
+/// Detection is exactly the spotter it was. A model that fails is tried again after a pause.
 final class SpotterTeam: @unchecked Sendable {
     /// Whether the team may run at all on this phone right now.
     static var isAvailable: Bool {
@@ -44,7 +44,7 @@ final class SpotterTeam: @unchecked Sendable {
     private var spotterBoxes: [CGRect] = []
     private var tracker = UnknownTracker()
     private var planner = TeamAskPlanner()
-    private var describerDead = false
+    private var usedDescriber = false
     private var generation = 0
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let store: TeachingExamples
@@ -69,7 +69,7 @@ final class SpotterTeam: @unchecked Sendable {
     func offer(_ pixelBuffer: CVPixelBuffer, isPortrait: Bool) {
         let t = Self.now()
         lock.lock()
-        guard running, !describerDead, !busy, t - lastCheck >= 1 / checksPerSecond else { lock.unlock(); return }
+        guard running, !busy, t - lastCheck >= 1 / checksPerSecond else { lock.unlock(); return }
         if ProcessInfo.processInfo.thermalState == .critical { lock.unlock(); return }   // rest when very hot
         busy = true
         lastCheck = t
@@ -95,6 +95,15 @@ final class SpotterTeam: @unchecked Sendable {
     func stop() {
         lock.lock(); running = false; lock.unlock()
         reset()
+        releaseDescriber()
+    }
+
+    /// Leaving Object Detection: let the vision model go, so it doesn't sit in memory beside the 601 (Sharp is
+    /// about 2 GB). Only if the team loaded or used it; an answer still running keeps its own copy until done.
+    func releaseDescriber() {
+        lock.lock(); let used = usedDescriber; usedDescriber = false; lock.unlock()
+        guard used else { return }
+        Task.detached(priority: .utility) { await OnDeviceVisionNarrator.shared.releaseEngine() }
     }
 
     // MARK: - One check
@@ -103,9 +112,17 @@ final class SpotterTeam: @unchecked Sendable {
 
     private func check(_ pb: CVPixelBuffer, isPortrait: Bool, generation gen: Int) {
         let started = Self.now()
-        let turn = TeamGeometry.needsQuarterTurn(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb),
-                                                 isPortrait: isPortrait)
-        let orientation: CGImagePropertyOrientation = turn ? .right : .up
+        // When the frame's shape doesn't match the phone's orientation, the 601 turns it before looking and maps its
+        // boxes back with its own arithmetic, which is not a plain quarter turn. Our boxes could not be compared
+        // with its boxes on such a frame, so the team sits it out (the camera normally hands over upright frames).
+        if TeamGeometry.needsQuarterTurn(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb),
+                                         isPortrait: isPortrait) {
+            lock.lock(); let current = gen == generation; if current { tracker.reset() }; lock.unlock()
+            if current { publish([], generation: gen) }
+            TeamLog.log(["event": "turned_frame_skipped"])
+            return
+        }
+        let orientation: CGImagePropertyOrientation = .up
         let request = VNGenerateObjectnessBasedSaliencyImageRequest()
         let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: orientation, options: [:])
         guard (try? handler.perform([request])) != nil,
@@ -120,12 +137,10 @@ final class SpotterTeam: @unchecked Sendable {
         tracker.drop { TeamGeometry.isKnown($0, spotter: spotter) }
         tracker.update(with: candidates)
         let tracks = tracker.tracks
-        let stable = tracks.filter { tracker.isStable($0) }
-        var ask: UnknownTracker.Track?
-        if !describerDead {
-            ask = planner.next(now: Self.now(), tracks: tracks, isStable: { self.tracker.isStable($0) })
-            if let ask { planner.began(ask.id); tracker.markAsked(ask.id) }
-        }
+        let stable = tracker.visible()
+        let isStable = { [tracker] (t: UnknownTracker.Track) in tracker.isStable(t) }
+        let ask = planner.next(now: Self.now(), tracks: tracks, isStable: isStable)
+        if let ask { planner.began(ask.id); tracker.markAsked(ask.id); usedDescriber = true }
         lock.unlock()
 
         TeamLog.log(["event": "check", "salient": salient.count, "unknown": candidates.count, "tracks": tracks.count,
@@ -153,21 +168,22 @@ final class SpotterTeam: @unchecked Sendable {
                 let hot = ProcessInfo.processInfo.thermalState == .serious
                     || ProcessInfo.processInfo.thermalState == .critical
                 lock.lock()
-                planner.finished(now: Self.now(), seconds: reply?.seconds ?? 2, hot: hot)
+                // Asked before a reset: the question is over, but its answer belongs to things that are gone.
+                guard gen == generation else { planner.finishedStale(); lock.unlock(); return }
                 guard let reply else {
-                    // No model, or it failed: the team bows out and the spotter carries on alone.
-                    describerDead = true
-                    tracker.reset()
+                    // No model, or it failed: the spotter carries on alone and the describer is tried again
+                    // after a pause (30 s, doubling up to 5 min), never written off for the session.
+                    planner.failed(now: Self.now())
+                    let failures = planner.failures
                     lock.unlock()
-                    TeamLog.log(["event": "describer_unavailable"])
-                    publish([], generation: gen)
+                    TeamLog.log(["event": "describer_unavailable", "failures": failures])
                     return
                 }
-                guard gen == generation else { lock.unlock(); return }
+                planner.finished(now: Self.now(), seconds: reply.seconds, hot: hot)
                 let name = DescriberAnswer.name(from: reply.answer)
                 let stillThere = tracker.setName(name, for: track.id)
                 let current = tracker.track(track.id)
-                let stable = tracker.tracks.filter { tracker.isStable($0) }
+                let stable = tracker.visible()
                 lock.unlock()
 
                 var saved: String?
@@ -187,7 +203,7 @@ final class SpotterTeam: @unchecked Sendable {
         }
     }
 
-    /// Unknown boxes (no name yet, or the describer was unsure) and named ones, for the overlay and the voice.
+    /// Unknown boxes still waiting for a name, and named ones, for the overlay and the voice.
     private func publish(_ tracks: [UnknownTracker.Track], generation gen: Int) {
         let out: [YOLODetection] = tracks.map { t in
             if let name = t.name {

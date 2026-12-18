@@ -6,9 +6,10 @@ import UIKit
 struct TeachingExamplesCard: View {
     @AppStorage(TeachingExamples.enabledKey) private var saving = false
     @ObservedObject private var appLang = AppLangObserver.shared
-    @State private var count = TeachingExamples.shared.count
+    @State private var count = 0
     @State private var shareURL: URL?
     @State private var confirmDelete = false
+    @State private var zipping = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -30,9 +31,16 @@ struct TeachingExamplesCard: View {
                     .font(.subheadline)
                 HStack(spacing: 12) {
                     Button(L("Share saved pictures")) {
-                        shareURL = TeachingExamples.shared.exportZip()
+                        guard !zipping else { return }
+                        zipping = true
+                        // Zipping many pictures takes a moment: off the main thread, the sheet opens when it's ready.
+                        Task.detached(priority: .userInitiated) {
+                            let url = TeachingExamples.shared.exportZip()
+                            await MainActor.run { shareURL = url; zipping = false }
+                        }
                     }
                     .buttonStyle(.bordered)
+                    .disabled(zipping)
                     Button(L("Delete saved pictures"), role: .destructive) { confirmDelete = true }
                         .buttonStyle(.bordered)
                 }
@@ -40,8 +48,11 @@ struct TeachingExamplesCard: View {
         }
         .padding()
         .background(RoundedRectangle(cornerRadius: 12).fill(.ultraThinMaterial.opacity(0.3)))
-        .onAppear { count = TeachingExamples.shared.count }
-        .sheet(isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } })) {
+        .task { await refreshCount() }
+        .onChange(of: saving) { _ in Task { await refreshCount() } }
+        // The zip in the temporary folder goes as soon as the share sheet closes.
+        .sheet(isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } }),
+               onDismiss: { TeachingExamples.shared.removeExport() }) {
             if let shareURL { TeachingShareSheet(items: [shareURL]) }
         }
         .alert(L("Delete saved pictures?"), isPresented: $confirmDelete) {
@@ -51,6 +62,13 @@ struct TeachingExamplesCard: View {
             }
             Button(L("Cancel"), role: .cancel) {}
         }
+    }
+}
+
+extension TeachingExamplesCard {
+    private func refreshCount() async {
+        let n = await Task.detached(priority: .utility) { TeachingExamples.shared.count }.value
+        count = n
     }
 }
 

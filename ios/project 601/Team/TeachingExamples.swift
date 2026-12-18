@@ -30,6 +30,13 @@ final class TeachingExamples: @unchecked Sendable {
 
     var labelsFile: URL { folder.appendingPathComponent("labels.jsonl") }
 
+    /// Where the share sheet's zip is made. Deleted when the sheet closes and with "Delete saved pictures".
+    var exportFile: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("RealTimeAICam-teaching-examples-\(folder.lastPathComponent).zip")
+    }
+
+    func removeExport() { try? FileManager.default.removeItem(at: exportFile) }
+
     /// Saves one named crop when the switch is on. Returns the picture's file, or nil when nothing was saved.
     @discardableResult
     func save(jpeg: Data, name: String, box: CGRect, level: String, date: Date = Date()) -> URL? {
@@ -73,6 +80,7 @@ final class TeachingExamples: @unchecked Sendable {
     func deleteAll() {
         lock.lock(); defer { lock.unlock() }
         try? FileManager.default.removeItem(at: folder)
+        removeExport()
     }
 
     /// One zip of the pictures and labels.jsonl, in the temporary folder, for the share sheet. The system zips
@@ -83,7 +91,7 @@ final class TeachingExamples: @unchecked Sendable {
         var result: URL?
         var coordError: NSError?
         NSFileCoordinator().coordinate(readingItemAt: folder, options: .forUploading, error: &coordError) { zipped in
-            let out = FileManager.default.temporaryDirectory.appendingPathComponent("RealTimeAICam-teaching-examples.zip")
+            let out = exportFile
             try? FileManager.default.removeItem(at: out)
             if (try? FileManager.default.copyItem(at: zipped, to: out)) != nil { result = out }
         }
