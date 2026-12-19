@@ -329,7 +329,6 @@ struct DescriberAnswerTests {
         #expect(DescriberAnswer.name(from: "White object") == nil)
         #expect(DescriberAnswer.name(from: "Metal cylinder") == nil)
         #expect(DescriberAnswer.name(from: "Small black thing") == nil)
-        #expect(DescriberAnswer.name(from: "Silver") == nil)
         // Real things with a color or material still get said.
         #expect(DescriberAnswer.name(from: "Black chair") == "black chair")
         #expect(DescriberAnswer.name(from: "Glass jar") == "glass jar")
@@ -338,6 +337,20 @@ struct DescriberAnswerTests {
         #expect(DescriberAnswer.name(from: "Moka pot") == "moka pot")
         #expect(DescriberAnswer.name(from: "Wooden block") == "wooden block")
         #expect(DescriberAnswer.name(from: "Rubik's cube") == "rubik's cube")
+        // Review round 1: real one-word things stay said, more vague endings go quiet, accents are fine.
+        for word in ["Glass", "Paper", "Stone", "Cloth", "Gold", "Rubber", "Silver", "Black light"] {
+            #expect(DescriberAnswer.name(from: word) == word.lowercased())
+        }
+        for vague in ["Rectangular object", "Cylindrical object", "Colorful object", "Blurry object",
+                      "Multicolored thing", "Black and white", "White"] {
+            #expect(DescriberAnswer.name(from: vague) == nil)
+        }
+        #expect(DescriberAnswer.name(from: "Café table") == "café table")
+        #expect(DescriberAnswer.name(from: "Jalapeño") == "jalapeño")
+        #expect(DescriberAnswer.name(from: "Ice cube") == "ice cube")
+        #expect(DescriberAnswer.name(from: "Chess piece") == "chess piece")
+        #expect(DescriberAnswer.name(from: "T-shirt") == "t-shirt")
+        #expect(DescriberAnswer.name(from: "3D printer") == "3d printer")
     }
 
     @Test func unsureMeansSilence() {

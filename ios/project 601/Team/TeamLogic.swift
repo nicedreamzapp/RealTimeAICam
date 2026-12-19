@@ -250,31 +250,40 @@ enum DescriberAnswer {
         "pattern", "wall", "walls", "floor", "ceiling", "ground", "sky", "room", "corner", "none", "n/a",
     ]
 
-    /// Words that only describe (color, material, size). Alone or in front of a vague head they name nothing.
-    private static let describers: Set<String> = [
-        "white", "black", "gray", "grey", "silver", "gold", "red", "orange", "yellow", "green", "blue", "purple",
-        "pink", "brown", "beige", "tan", "dark", "light", "bright", "clear", "transparent", "shiny", "metal",
-        "metallic", "plastic", "wooden", "wood", "glass", "paper", "fabric", "cloth", "rubber", "stone", "small",
-        "large", "big", "little", "tiny", "round", "square", "flat", "tall", "long", "short", "thin", "thick",
+    /// Plain colors. A name made only of these ("white", "black and white") names nothing.
+    /// Gold and silver stay out: alone they are usually a thing.
+    private static let colors: Set<String> = [
+        "white", "black", "gray", "grey", "red", "orange", "yellow", "green", "blue", "purple", "pink", "brown",
+        "beige", "tan", "and", "multicolored", "colorful",
     ]
-    /// Heads that are a shape or a placeholder, not a thing ("white object", "metal cylinder").
-    private static let vagueHeads: Set<String> = [
-        "object", "objects", "thing", "things", "item", "items", "shape", "shapes", "piece", "pieces", "stuff",
-        "cylinder", "sphere", "cube", "rectangle", "circle", "oval", "triangle", "blob", "material",
+    /// Describing words (color, material, size) that may sit in front of a shape ("metal cylinder").
+    private static let describers: Set<String> = colors.union([
+        "silver", "gold", "dark", "light", "bright", "clear", "transparent", "shiny", "metal", "metallic", "plastic",
+        "wooden", "wood", "glass", "paper", "fabric", "cloth", "rubber", "stone", "small", "large", "big", "little",
+        "tiny", "round", "square", "flat", "tall", "long", "short", "thin", "thick",
+    ])
+    /// Placeholder endings: whatever comes before them, the name says nothing ("rectangular object").
+    private static let placeholderHeads: Set<String> = [
+        "object", "objects", "thing", "things", "item", "items", "stuff", "shape", "shapes", "blob", "material",
+    ]
+    /// Shape endings: silent only after describing words ("metal cylinder"), so "ice cube" and
+    /// "chess piece" are still said.
+    private static let shapeHeads: Set<String> = [
+        "cylinder", "sphere", "cube", "rectangle", "circle", "oval", "triangle", "piece", "pieces",
     ]
 
-    /// True for a name that would only confuse when spoken: letters outside plain English, or only
-    /// describing words ending in a shape or placeholder. Found by the 12/18 photo replay ("l阔窗",
-    /// "white object", "metal cylinder" were all spoken as names).
+    /// True for a name that would only confuse when spoken: letters outside plain English (accents are
+    /// fine: "café table"), only colors, a placeholder ending, or describing words + a shape. Found by the
+    /// 12/18 photo replay ("l阔窗", "white object", "metal cylinder" were all spoken as names).
     static func isGarbled(_ name: String) -> Bool {
-        let plain = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz -'’")
-        if name.unicodeScalars.contains(where: { !plain.contains($0) && !CharacterSet.decimalDigits.contains($0) }) {
-            return true
-        }
-        let words = name.split(separator: " ").map(String.init)
+        let folded = name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US"))
+        let plain = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789 -'’")
+        if folded.unicodeScalars.contains(where: { !plain.contains($0) }) { return true }
+        let words = folded.split(separator: " ").map(String.init)
         guard let head = words.last else { return true }
-        if words.allSatisfy({ describers.contains($0) }) { return true }
-        return vagueHeads.contains(head) && words.dropLast().allSatisfy({ describers.contains($0) })
+        if words.allSatisfy({ colors.contains($0) }) { return true }
+        if words.count >= 2, placeholderHeads.contains(head) { return true }
+        return words.count >= 2 && shapeHeads.contains(head) && words.dropLast().allSatisfy({ describers.contains($0) })
     }
 
     static func name(from raw: String) -> String? {
