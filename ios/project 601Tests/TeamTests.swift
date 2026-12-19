@@ -324,6 +324,20 @@ struct DescriberAnswerTests {
         #expect(DescriberAnswer.name(from: "\"A toaster\"") == "toaster")
         #expect(DescriberAnswer.name(from: "Answer: It is a rice cooker") == "rice cooker")
         #expect(DescriberAnswer.name(from: "“Stand mixer”") == "stand mixer")
+        // Garbled or vague names stay silent (12/18 photo replay).
+        #expect(DescriberAnswer.name(from: "l阔窗") == nil)
+        #expect(DescriberAnswer.name(from: "White object") == nil)
+        #expect(DescriberAnswer.name(from: "Metal cylinder") == nil)
+        #expect(DescriberAnswer.name(from: "Small black thing") == nil)
+        #expect(DescriberAnswer.name(from: "Silver") == nil)
+        // Real things with a color or material still get said.
+        #expect(DescriberAnswer.name(from: "Black chair") == "black chair")
+        #expect(DescriberAnswer.name(from: "Glass jar") == "glass jar")
+        #expect(DescriberAnswer.name(from: "Artwork") == "artwork")
+        #expect(DescriberAnswer.name(from: "Watch") == "watch")
+        #expect(DescriberAnswer.name(from: "Moka pot") == "moka pot")
+        #expect(DescriberAnswer.name(from: "Wooden block") == "wooden block")
+        #expect(DescriberAnswer.name(from: "Rubik's cube") == "rubik's cube")
     }
 
     @Test func unsureMeansSilence() {
