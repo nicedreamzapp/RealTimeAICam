@@ -59,6 +59,11 @@ enum TeamGeometry {
         return area(r) * (1 - 0.7 * min(1, d))
     }
 
+    /// The track whose box centre is nearest the middle of the frame.
+    static func nearestCenter(_ tracks: [UnknownTracker.Track]) -> UnknownTracker.Track? {
+        tracks.min { hypot($0.rect.midX - 0.5, $0.rect.midY - 0.5) < hypot($1.rect.midX - 0.5, $1.rect.midY - 0.5) }
+    }
+
     /// The crop handed to the describer: the box plus a margin of context on every side, kept inside the frame.
     static func cropRect(_ r: CGRect, margin: CGFloat = 0.15) -> CGRect {
         let dx = r.width * margin, dy = r.height * margin
@@ -201,10 +206,19 @@ struct TeamAskPlanner {
         return hot ? min(maxGap * 2, g * 2) : g
     }
 
+    /// FAST phones (PhoneLevel.fast): ask only about the one stable thing nearest the middle of the screen; once
+    /// that one is asked, nothing else is until a different thing is nearest the middle.
+    var centerOnly = false
+
     /// The track to ask about now, or nil: nothing in flight, the gap has passed, and among the stable tracks
-    /// never asked, the one with the highest priority.
+    /// never asked, the one with the highest priority (or, `centerOnly`, the one nearest the middle if unasked).
     func next(now: TimeInterval, tracks: [UnknownTracker.Track], isStable: (UnknownTracker.Track) -> Bool) -> UnknownTracker.Track? {
         guard inFlight == nil, now >= nextAllowed else { return nil }
+        if centerOnly {
+            guard let middle = TeamGeometry.nearestCenter(tracks.filter(isStable)),
+                  !middle.asked, middle.name == nil else { return nil }
+            return middle
+        }
         return tracks.filter { !$0.asked && $0.name == nil && isStable($0) }
             .max { TeamGeometry.priority($0.rect) < TeamGeometry.priority($1.rect) }
     }

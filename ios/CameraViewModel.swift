@@ -279,6 +279,7 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     private let teamLock = NSLock()
     private var team: SpotterTeam?
     private var teamCheckedAt: CFTimeInterval = 0
+    private var teamLevel: PhoneLevel?
     /// Main thread: the spotter's latest boxes and the team's, merged into `detections`.
     private var spotterDetections: [YOLODetection] = []
     private var teamDetections: [YOLODetection] = []
@@ -977,6 +978,10 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
             let timeSpan = lastFrameTimestamps.last! - lastFrameTimestamps.first!
             let fps = Double(lastFrameTimestamps.count - 1) / max(timeSpan, 0.001)
             DispatchQueue.main.async { self.framesPerSecond = fps }
+            // The phone level's live watch. Frames this view skips on purpose when warm (processEveryNFrames) are
+            // not the phone falling behind, so the reading is the rate the 601 keeps up with.
+            PhoneLevels.shared.feed(spotterFps: fps * Double(processEveryNFrames),
+                                    thermal: ProcessInfo.processInfo.thermalState, now: timestamp)
             #if DEBUG
             if timestamp - fpsLoggedAt >= 2 {
                 fpsLoggedAt = timestamp
@@ -1004,8 +1009,14 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         teamCheckedAt = now
         teamLock.unlock()
 
-        let wanted = SpotterTeam.isAvailable
+        // How much the team does on this phone (PhoneLevels): the self-test's pick, stepped down live when hot or slow.
+        let level = PhoneLevels.shared.level
+        let wanted = level != .basic && SpotterTeam.isAvailable
         teamLock.lock(); defer { teamLock.unlock() }
+        if level != teamLevel {
+            TeamLog.log(["event": "team_level", "level": level.rawValue])
+            teamLevel = level
+        }
         if wanted, team == nil {
             let made = SpotterTeam()
             made.onUpdate = { [weak self] boxes in self?.teamUpdated(boxes) }
@@ -1014,6 +1025,7 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
             old.stop()
             team = nil
         }
+        team?.setCenterOnly(level == .fast)
         return team
     }
 

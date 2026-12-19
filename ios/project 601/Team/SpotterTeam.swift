@@ -82,6 +82,11 @@ final class SpotterTeam: @unchecked Sendable {
         }
     }
 
+    /// PhoneLevel.fast: ask only about the unknown nearest the middle of the screen. Any thread.
+    func setCenterOnly(_ on: Bool) {
+        lock.lock(); planner.centerOnly = on; lock.unlock()
+    }
+
     /// Leaving Object Detection or the camera paused: forget every unknown and any answer still on its way.
     func reset() {
         lock.lock()
