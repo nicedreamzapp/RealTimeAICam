@@ -206,21 +206,17 @@ struct TeamAskPlanner {
         return hot ? min(maxGap * 2, g * 2) : g
     }
 
-    /// FAST phones (PhoneLevel.fast): ask only about the one stable thing nearest the middle of the screen; once
-    /// that one is asked, nothing else is until a different thing is nearest the middle.
+    /// FAST phones (PhoneLevel.fast): one question at a time, always about the stable, never-asked thing nearest
+    /// the middle of the screen (instead of the biggest).
     var centerOnly = false
 
     /// The track to ask about now, or nil: nothing in flight, the gap has passed, and among the stable tracks
-    /// never asked, the one with the highest priority (or, `centerOnly`, the one nearest the middle if unasked).
+    /// never asked, the one with the highest priority (or, `centerOnly`, the one nearest the middle).
     func next(now: TimeInterval, tracks: [UnknownTracker.Track], isStable: (UnknownTracker.Track) -> Bool) -> UnknownTracker.Track? {
         guard inFlight == nil, now >= nextAllowed else { return nil }
-        if centerOnly {
-            guard let middle = TeamGeometry.nearestCenter(tracks.filter(isStable)),
-                  !middle.asked, middle.name == nil else { return nil }
-            return middle
-        }
-        return tracks.filter { !$0.asked && $0.name == nil && isStable($0) }
-            .max { TeamGeometry.priority($0.rect) < TeamGeometry.priority($1.rect) }
+        let open = tracks.filter { !$0.asked && $0.name == nil && isStable($0) }
+        if centerOnly { return TeamGeometry.nearestCenter(open) }
+        return open.max { TeamGeometry.priority($0.rect) < TeamGeometry.priority($1.rect) }
     }
 
     mutating func began(_ id: UUID) { inFlight = id }

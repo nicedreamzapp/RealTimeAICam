@@ -4,8 +4,8 @@ import CoreVideo
 import Foundation
 import UIKit
 
-/// The silent self-test (Matt 12/19): on first launch, and again after an app or OS update, time this phone and
-/// pick its PhoneLevel. About 3 s on a quick phone; nothing on screen, nothing downloaded.
+/// The silent self-test (Matt 12/19): the first time Object Detection could use the team, and again after an app or
+/// OS update, time this phone and pick its PhoneLevel. A few seconds; nothing on screen, nothing downloaded.
 ///
 /// 1. The 601: the bundled speed-check photo as a camera-sized frame, through the same Metal resize and model the
 ///    camera uses, a few times; frames a second from the median.
@@ -40,13 +40,25 @@ enum PhoneSelfTest {
         return OnDeviceVisionNarrator.isBundled
     }
 
-    /// Called once at launch. Uses the stored result when it is still good, otherwise measures.
-    static func runIfNeeded() async {
+    private static let lock = NSLock()
+    private static var startedThisLaunch = false
+
+    /// Called by the camera each time Object Detection could use the team (every few seconds); does something only
+    /// the first time per launch. A still-good stored result is used at once; otherwise the team stays off while
+    /// the phone is measured in the background. Never at app launch, so people who never open Object Detection
+    /// never wait behind it.
+    static func startIfNeeded() {
+        lock.lock()
+        guard !startedThisLaunch else { lock.unlock(); return }
+        startedThisLaunch = true
+        lock.unlock()
+
         let levels = PhoneLevels.shared
         if let forced = levels.forcedLevel {
             TeamLog.log(["event": "phone_level", "level": forced.rawValue, "source": "forced (-phoneLevel)"])
         }
-        var old = stored
+        let saved = stored
+        var old = saved
         #if DEBUG
         // `-phoneSelfTestAgain`: measure again now even if nothing changed (on-phone testing).
         if ProcessInfo.processInfo.arguments.contains("-phoneSelfTestAgain") { old = nil }
@@ -58,15 +70,46 @@ enum PhoneSelfTest {
             return
         }
         levels.setTesting(true)
-        defer { levels.setTesting(false) }
-        // Let the first screen settle before the GPU gets busy.
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        Task.detached(priority: .utility) {
+            let result = await measure()
+            if let result {
+                levels.adopt(result)
+            } else if let saved {
+                // Not measured this time: the last result (from before the update) serves until the next launch.
+                levels.adopt(saved)
+            }
+            levels.setTesting(false)
+        }
+    }
+
+    /// Whether this is a fair moment to time the phone (PhoneLevelRules.canTest).
+    private static func fairMoment() async -> Bool {
+        let active = await MainActor.run { UIApplication.shared.applicationState == .active }
+        let info = ProcessInfo.processInfo
+        return PhoneLevelRules.canTest(thermal: info.thermalState, lowPower: info.isLowPowerModeEnabled, active: active)
+    }
+
+    private static func skipped(_ why: String) -> PhoneSelfTestResult? {
+        TeamLog.log(["event": "phone_self_test_skipped", "why": why, "thermal": ProcessInfo.processInfo.thermalState.rawValue,
+                     "low_power": ProcessInfo.processInfo.isLowPowerModeEnabled])
+        return nil
+    }
+
+    /// Measures and, when the result is worth keeping, stores it. Nil when the moment was not fair (hot, Low Power
+    /// Mode, in the background, the describer busy): nothing stored, measured again on the next launch.
+    private static func measure() async -> PhoneSelfTestResult? {
+        guard await fairMoment() else { return skipped("not a fair moment") }
         let started = Date()
         let fps = await Task.detached(priority: .userInitiated) { measureSpotter() }.value ?? 0
         var describer: (seconds: Double, level: String, load: Double)?
         if #available(iOS 17.0, *), describerAvailable {
-            describer = await measureDescriber()
+            switch await measureDescriber() {
+            case .busy: return skipped("describer busy")
+            case .none: break
+            case let .timed(seconds, level, load): describer = (seconds, level, load)
+            }
         }
+        guard await fairMoment() else { return skipped("not a fair moment by the end") }
         let result = PhoneSelfTestResult(
             level: PhoneLevelRules.level(spotterFps: fps, describerSeconds: describer?.seconds),
             spotterFps: (fps * 10).rounded() / 10,
@@ -74,9 +117,11 @@ enum PhoneSelfTest {
             describerLevel: describer?.level,
             describerLoadSeconds: describer.map { ($0.load * 100).rounded() / 100 },
             appVersion: appVersion, osVersion: osVersion, date: Date())
-        stored = result
-        levels.adopt(result)
-        log(result, source: "self-test", tookSeconds: Date().timeIntervalSince(started))
+        let save = PhoneLevelRules.shouldSave(result)
+        if save { stored = result }
+        log(result, source: save ? "self-test" : "self-test (this session only, measured again next launch)",
+            tookSeconds: Date().timeIntervalSince(started))
+        return result
     }
 
     private static func log(_ r: PhoneSelfTestResult, source: String, tookSeconds: Double? = nil) {
@@ -134,30 +179,37 @@ enum PhoneSelfTest {
 
     // MARK: - The describer
 
-    /// A warm answer on the bundled crop with the model the team would use. Never downloads: the narrator loads only
-    /// what is on the phone. The model is let go afterwards, so it doesn't sit in memory until the team needs it.
+    enum DescriberTiming { case timed(seconds: Double, level: String, load: Double), none, busy }
+
+    /// A warm answer on the bundled crop with the model the team would use, timed by the engine's own clock (time
+    /// waiting in the background or behind another answer is not counted). Never downloads: the narrator loads only
+    /// what is on the phone. Never starts beside another answer (`busy`). The model is let go afterwards, so it
+    /// doesn't sit in memory until the team needs it.
     @available(iOS 17.0, *)
-    private static func measureDescriber() async -> (seconds: Double, level: String, load: Double)? {
-        guard let photo = photo() else { return nil }
+    private static func measureDescriber() async -> DescriberTiming {
+        guard let photo = photo() else { return .none }
         let e = photo.extent
         let r = CGRect(x: cropRect.minX * e.width, y: (1 - cropRect.maxY) * e.height,
                        width: cropRect.width * e.width, height: cropRect.height * e.height).integral
-        guard let crop = CIContext().createCGImage(photo.cropped(to: r), from: r) else { return nil }
-        // The first answer after loading is a cold one (found on the iPhone 12, 12/19: 7 s cold, about 2 s warm
-        // live), so it only warms the model up; the second is the one timed, as the team's answers run warm. A
-        // first answer already far past FAST's cutoff is not repeated.
+        guard let crop = CIContext().createCGImage(photo.cropped(to: r), from: r) else { return .none }
+        let narrator = OnDeviceVisionNarrator.shared
+        // The first answer after loading only warms the model up; the second is the one timed, as the team's
+        // answers run warm. A first answer already far past FAST's cutoff is not repeated.
+        guard await narrator.answering == 0 else { return .busy }
         let started = Date()
-        guard let cold = await OnDeviceVisionNarrator.shared.nameObject(crop) else {
-            await OnDeviceVisionNarrator.shared.releaseEngine()
-            return nil
+        guard let cold = await narrator.nameObject(crop) else {
+            await narrator.releaseEngine()
+            return .none
         }
         let load = max(0, Date().timeIntervalSince(started) - cold.seconds)
         var warm = cold
-        if cold.seconds <= PhoneLevelRules.fastMaxDescriberSeconds * 3,
-           let again = await OnDeviceVisionNarrator.shared.nameObject(crop) { warm = again }
-        await OnDeviceVisionNarrator.shared.releaseEngine()
+        if cold.seconds <= PhoneLevelRules.fastMaxDescriberSeconds * 3 {
+            guard await narrator.answering == 0 else { await narrator.releaseEngine(); return .busy }
+            if let again = await narrator.nameObject(crop) { warm = again }
+        }
+        await narrator.releaseEngine()
         TeamLog.log(["event": "phone_self_test_answer", "raw": warm.answer, "cold_s": (cold.seconds * 100).rounded() / 100,
                      "warm_s": (warm.seconds * 100).rounded() / 100])
-        return (warm.seconds, warm.level, load)
+        return .timed(seconds: warm.seconds, level: warm.level, load: load)
     }
 }

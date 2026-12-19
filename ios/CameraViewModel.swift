@@ -1010,8 +1010,11 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         teamLock.unlock()
 
         // How much the team does on this phone (PhoneLevels): the self-test's pick, stepped down live when hot or slow.
+        // The self-test itself runs the first time Object Detection could use the team, not at app launch.
+        let available = SpotterTeam.isAvailable
+        if available { PhoneSelfTest.startIfNeeded() }
         let level = PhoneLevels.shared.level
-        let wanted = level != .basic && SpotterTeam.isAvailable
+        let wanted = level != .basic && available
         teamLock.lock(); defer { teamLock.unlock() }
         if level != teamLevel {
             TeamLog.log(["event": "team_level", "level": level.rawValue])
@@ -1024,6 +1027,12 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         } else if !wanted, let old = team {
             old.stop()
             team = nil
+            // Its boxes go now (stop()'s own clear holds the team weakly and may never run), so named things
+            // are no longer drawn or spoken.
+            DispatchQueue.main.async { [self] in
+                teamDetections = []
+                detections = spotterDetections
+            }
         }
         team?.setCenterOnly(level == .fast)
         return team

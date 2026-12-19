@@ -37,14 +37,13 @@ final class ModelSetup: ObservableObject {
         VisionModelDownloader.shared.resumeInterrupted()
         // Then a hand pick that is neither here nor on its way goes back to automatic.
         ModelPicker.dropStalePick()
-        Task {
-            // How much the camera's team does on this phone (PhoneLevel); runs before the speed check below so
-            // the two never use the vision model at once.
-            await PhoneSelfTest.runIfNeeded()
-            guard #available(iOS 17.0, *), VisionModelStore.isInstalled, ModelPicker.balancedSeconds == nil else { return }
-            // Let the camera and first screen settle before the GPU gets busy.
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            await runSpeedCheck()
+        guard #available(iOS 17.0, *), VisionModelStore.isInstalled else { return }
+        if ModelPicker.balancedSeconds == nil {
+            Task {
+                // Let the camera and first screen settle before the GPU gets busy.
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                await runSpeedCheck()
+            }
         }
     }
 

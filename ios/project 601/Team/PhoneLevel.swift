@@ -59,10 +59,13 @@ enum PhoneLevelRules {
     /// Live: the spotter under this for `stepDownAfter` seconds (or the phone hot that long): one level down.
     static let stepDownFps = 20.0
     static let stepDownAfter: TimeInterval = 5
-    /// Live: cool (nominal or fair) and the spotter over this for `stepUpAfter` seconds: one level up, never above
-    /// what the self-test picked.
+    /// Live: cool (nominal or fair) and the spotter over this for `stepUpAfter` seconds (longer after slow step downs,
+    /// see `maxStepUpAfter`): one level up, never above what the self-test picked.
     static let stepUpFps = 25.0
     static let stepUpAfter: TimeInterval = 60
+    /// Each step down for a slow 601 (not heat) this session doubles the wait before stepping back up, up to this:
+    /// when the team itself is what slows the 601, the level must not flip every minute and lose every name.
+    static let maxStepUpAfter: TimeInterval = 960
 
     /// The level for the self-test's numbers. `describerSeconds` nil = no describer could be timed (no model on the
     /// phone, or it failed): the 601 alone.
@@ -71,6 +74,19 @@ enum PhoneLevelRules {
         if s <= qualityMaxDescriberSeconds { return .quality }
         if s <= fastMaxDescriberSeconds { return .fast }
         return .basic
+    }
+
+    /// Whether the self-test may run now: a hot phone, Low Power Mode or the app in the background would time
+    /// the moment, not the phone. Not now = no result saved, tried again on the next launch.
+    static func canTest(thermal: ProcessInfo.ThermalState, lowPower: Bool, active: Bool) -> Bool {
+        active && !lowPower && thermal != .serious && thermal != .critical
+    }
+
+    /// Whether a result is kept until the next update. A BASIC that came only from the describer's time (the 601 was
+    /// quick and the describer did answer) is used for this session but measured again on the next launch: one slow
+    /// moment must not leave a working phone silent on unknown things for months.
+    static func shouldSave(_ r: PhoneSelfTestResult) -> Bool {
+        !(r.level == .basic && r.spotterFps >= minSpotterFps && r.describerSeconds != nil)
     }
 
     /// Whether the self-test must run (again): never run, the app or the OS changed, or last time there was no
@@ -108,6 +124,13 @@ struct PhoneLevelGovernor {
     /// Since when it has been cool and quick without a break.
     private(set) var goodSince: TimeInterval?
     private var lastFeed: TimeInterval?
+    /// Step downs this session for a slow 601 (not heat); each one doubles `stepUpWait`.
+    private(set) var slowStepDowns = 0
+
+    /// How long cool and quick must last before the next step up.
+    var stepUpWait: TimeInterval {
+        min(PhoneLevelRules.maxStepUpAfter, PhoneLevelRules.stepUpAfter * pow(2, Double(slowStepDowns)))
+    }
     /// A gap this long between readings (camera paused, another screen) starts both clocks over.
     var maxFeedGap: TimeInterval = 1.5
 
@@ -140,11 +163,12 @@ struct PhoneLevelGovernor {
 
         if let since = badSince, now - since >= PhoneLevelRules.stepDownAfter - 1e-6, level > .basic {
             level = level.lower
+            if !Self.isHot(thermal) { slowStepDowns += 1 }
             badSince = now   // another step needs another full stretch
             goodSince = nil
             return .down(level)
         }
-        if let since = goodSince, now - since >= PhoneLevelRules.stepUpAfter - 1e-6, level < ceiling {
+        if let since = goodSince, now - since >= stepUpWait - 1e-6, level < ceiling {
             level = level.higher
             goodSince = now
             return .up(level)

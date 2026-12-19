@@ -45,6 +45,29 @@ struct PhoneLevelChoiceTests {
         #expect(PhoneLevelRules.needsTest(stored: r, appVersion: "1.5 (10)", osVersion: "26.2", describerAvailable: true))
     }
 
+    @Test func neverTimesAHotPhoneLowPowerModeOrTheBackground() {
+        #expect(PhoneLevelRules.canTest(thermal: .nominal, lowPower: false, active: true))
+        #expect(PhoneLevelRules.canTest(thermal: .fair, lowPower: false, active: true))
+        #expect(!PhoneLevelRules.canTest(thermal: .serious, lowPower: false, active: true))
+        #expect(!PhoneLevelRules.canTest(thermal: .critical, lowPower: false, active: true))
+        #expect(!PhoneLevelRules.canTest(thermal: .nominal, lowPower: true, active: true))
+        #expect(!PhoneLevelRules.canTest(thermal: .nominal, lowPower: false, active: false))
+    }
+
+    private func measured(fps: Double, describer: Double?) -> PhoneSelfTestResult {
+        PhoneSelfTestResult(level: PhoneLevelRules.level(spotterFps: fps, describerSeconds: describer), spotterFps: fps,
+                            describerSeconds: describer, describerLevel: nil, describerLoadSeconds: nil,
+                            appVersion: "1.5 (10)", osVersion: "26.2", date: Date())
+    }
+
+    @Test func aBasicFromTheDescribersTimeAloneIsNotSaved() {
+        #expect(!PhoneLevelRules.shouldSave(measured(fps: 120, describer: 7)))   // the warm iPhone 12, 12/19
+        #expect(PhoneLevelRules.shouldSave(measured(fps: 120, describer: 1.6)))   // FAST
+        #expect(PhoneLevelRules.shouldSave(measured(fps: 120, describer: 0.3)))   // QUALITY
+        #expect(PhoneLevelRules.shouldSave(measured(fps: 12, describer: 7)))      // the 601 itself too slow
+        #expect(PhoneLevelRules.shouldSave(measured(fps: 120, describer: nil)))   // no model: re-tested once one arrives
+    }
+
     @Test func theResultSurvivesStorage() throws {
         let r = result(describer: 2.5)
         let back = try JSONDecoder().decode(PhoneSelfTestResult.self, from: JSONEncoder().encode(r))
@@ -94,10 +117,11 @@ struct PhoneLevelGovernorTests {
         #expect(g.level == .quality)
     }
 
-    @Test func coolAndQuickForAMinuteStepsBackUp() {
+    @Test func coolAndQuickForAMinuteStepsBackUpAfterHeat() {
         var g = PhoneLevelGovernor(ceiling: .quality)
-        _ = run(&g, from: 0, to: 5.05, fps: 15)
+        _ = run(&g, from: 0, to: 5.05, fps: 30, thermal: .serious)
         #expect(g.level == .fast)
+        #expect(g.stepUpWait == 60)
         #expect(run(&g, from: 5.1, to: 65.0, fps: 30, thermal: .fair).isEmpty)
         #expect(run(&g, from: 65.1, to: 65.3, fps: 30, thermal: .fair) == [.up(.quality)])
     }
@@ -119,8 +143,39 @@ struct PhoneLevelGovernorTests {
         var d = PhoneLevelGovernor(ceiling: .fast)
         _ = run(&d, from: 0, to: 5.05, fps: 10)
         #expect(d.level == .basic)
-        #expect(run(&d, from: 5.1, to: 300, fps: 60) == [.up(.fast)])
+        #expect(run(&d, from: 5.1, to: 600, fps: 60) == [.up(.fast)])
         #expect(d.level == .fast)
+    }
+
+    @Test func eachSlowStepDownDoublesTheWaitBeforeSteppingUp() {
+        // The team itself slows the 601: FAST -> BASIC -> FAST must not flip every minute.
+        var g = PhoneLevelGovernor(ceiling: .fast)
+        _ = run(&g, from: 0, to: 5.0, fps: 15)
+        #expect(g.level == .basic && g.slowStepDowns == 1 && g.stepUpWait == 120)
+        #expect(run(&g, from: 5.1, to: 125.0, fps: 30).isEmpty)
+        #expect(run(&g, from: 125.1, to: 125.2, fps: 30) == [.up(.fast)])
+        // slow again: down, and now four minutes before the next try
+        _ = run(&g, from: 125.3, to: 130.3, fps: 15)
+        #expect(g.level == .basic && g.stepUpWait == 240)
+        #expect(run(&g, from: 130.4, to: 370.3, fps: 30).isEmpty)
+        #expect(run(&g, from: 370.4, to: 370.5, fps: 30) == [.up(.fast)])
+    }
+
+    @Test func theWaitBeforeSteppingUpStopsGrowingAt16Minutes() {
+        var g = PhoneLevelGovernor(ceiling: .fast)
+        var t = 0.0
+        for _ in 0 ..< 8 {
+            _ = run(&g, from: t, to: t + 5, fps: 10)   // down
+            _ = run(&g, from: t + 5.1, to: t + 5.1 + g.stepUpWait, fps: 30)   // back up
+            t += 6 + g.stepUpWait
+        }
+        #expect(g.stepUpWait == PhoneLevelRules.maxStepUpAfter)
+    }
+
+    @Test func aHotStepDownDoesNotGrowTheWait() {
+        var g = PhoneLevelGovernor(ceiling: .quality)
+        _ = run(&g, from: 0, to: 5.0, fps: 30, thermal: .critical)
+        #expect(g.level == .fast && g.slowStepDowns == 0 && g.stepUpWait == 60)
     }
 
     @Test func aGapInReadingsStartsTheClocksOver() {
@@ -154,15 +209,19 @@ struct FastLevelCenterPickTests {
         #expect(p.next(now: 0, tracks: [bigCorner, smallMiddle], isStable: always)?.id == bigCorner.id)
     }
 
-    @Test func onceTheMiddleThingIsAskedNothingElseIs() {
+    @Test func aNamedOrAskedMiddleThingDoesNotBlockTheOthers() {
         var p = TeamAskPlanner()
         p.centerOnly = true
-        var middle = track(CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2))
-        middle.asked = true
-        middle.answered = true
-        middle.name = "lamp"
-        let side = track(CGRect(x: 0.0, y: 0.0, width: 0.2, height: 0.2))
-        #expect(p.next(now: 0, tracks: [middle, side], isStable: always) == nil)
+        var named = track(CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2))
+        named.asked = true
+        named.answered = true
+        named.name = "lamp"
+        var waiting = track(CGRect(x: 0.42, y: 0.42, width: 0.15, height: 0.15))
+        waiting.asked = true
+        let near = track(CGRect(x: 0.2, y: 0.2, width: 0.2, height: 0.2))
+        let far = track(CGRect(x: 0.0, y: 0.0, width: 0.2, height: 0.2))
+        #expect(p.next(now: 0, tracks: [named, waiting, far, near], isStable: always)?.id == near.id)
+        #expect(p.next(now: 0, tracks: [named, waiting], isStable: always) == nil)
     }
 
     @Test func anUnstableMiddleThingDoesNotBlockTheNearestStableOne() {

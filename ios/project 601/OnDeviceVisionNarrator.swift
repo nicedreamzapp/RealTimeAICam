@@ -21,6 +21,8 @@ actor OnDeviceVisionNarrator {
 
     private var engine: LlamaVisionEngine?
     private var unavailable = false
+    /// Answers on the model right now (the phone self-test never starts beside one).
+    private(set) var answering = 0
 
     /// Native timings of every model pass since the last `resetPassStats()`,
     /// read by the on-phone photo test (PhotoSetTest).
@@ -46,6 +48,8 @@ actor OnDeviceVisionNarrator {
                      wholeSentences: Bool = true) async throws -> String {
         func once(_ e: LlamaVisionEngine) async throws -> String {
             await Self.waitUntilActive()
+            answering += 1
+            defer { answering -= 1 }
             let answer = try await Task.detached(priority: .userInitiated) {
                 try e.respond(system: system, question: question, image: image,
                               maxTokens: maxTokens, temperature: temperature)
@@ -314,7 +318,11 @@ actor OnDeviceVisionNarrator {
             let started = Date()
             let answer = try await run(model, system: DescriberAnswer.system, question: DescriberAnswer.question,
                                        image: image, maxTokens: 10, wholeSentences: false)
-            return (answer, Date().timeIntervalSince(started), model.level.rawValue)
+            // The engine's own clock: time in the background (waitUntilActive) or queued behind another answer is
+            // not the phone's speed. The wall clock only if the engine reported nothing.
+            let engineMs = (engine ?? model).lastStats.totalMs
+            let seconds = engineMs > 0 ? engineMs / 1000 : Date().timeIntervalSince(started)
+            return (answer, seconds, model.level.rawValue)
         } catch {
             if case VisionNarratorError.noModelInBundle = error { return nil }
             engine = nil
