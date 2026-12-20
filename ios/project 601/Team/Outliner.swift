@@ -1,6 +1,7 @@
 import CoreImage
 import CoreML
 import CoreVideo
+import QuartzCore
 import Foundation
 
 /// The QUALITY level's outliner: YOLOE-26s prompt-free seg (yoloe26s_pf), the one the 12/19 photo test used, its own
@@ -71,24 +72,36 @@ final class Outliner {
         }
         let selected = OutlineTrim.select(found.map(\.outline), frameWidth: w, frameHeight: h)
         // Masks for the selected rows: the maker's way, the 32 weights times the prototypes, cut to the box,
-        // over 0.5 after the sigmoid (= over 0 before it).
+        // over 0.5 after the sigmoid (= over 0 before it). Only for outlines the score cut (T4) keeps; the rest are
+        // dropped before any mask is looked at, so they get an empty one.
         var result: [Outline] = []
         for o in selected {
+            guard o.score >= OutlineRules.minScore else { result.append(o); continue }
             guard let row = found.first(where: { $0.outline == o }) else { continue }
             var m = o
-            m.mask = mask(protos: protos, det: det, row: row.index * rs, cs: cs, box: row.lb)
+            var weights = [Float](repeating: 0, count: 32)
+            for k in 0 ..< 32 { weights[k] = Self.float(det, row.index * rs + (6 + k) * cs) }
+            switch protos.dataType {
+            case .float16:
+                m.mask = Self.mask(protos.dataPointer.assumingMemoryBound(to: Float16.self), strides: protos.strides,
+                                   weights: weights, box: row.lb)
+            case .float32:
+                m.mask = Self.mask(protos.dataPointer.assumingMemoryBound(to: Float.self), strides: protos.strides,
+                                   weights: weights, box: row.lb)
+            default:
+                continue
+            }
             result.append(m)
         }
         return (result, found.count)
     }
 
-    private func mask(protos: MLMultiArray, det: MLMultiArray, row: Int, cs: Int,
-                      box: (Float, Float, Float, Float)) -> OutlineMask {
-        let g = Self.gridSize
-        let cell = Float(Self.inputSize) / Float(g)
-        let ps = (protos.strides[1].intValue, protos.strides[2].intValue, protos.strides[3].intValue)
-        var weights = [Float](repeating: 0, count: 32)
-        for k in 0 ..< 32 { weights[k] = Self.float(det, row + (6 + k) * cs) }
+    /// One mask, reading the prototypes through one typed pointer (no per-read type switch).
+    private static func mask<T: BinaryFloatingPoint>(_ p: UnsafePointer<T>, strides: [NSNumber], weights: [Float],
+                                                     box: (Float, Float, Float, Float)) -> OutlineMask {
+        let g = gridSize
+        let cell = Float(inputSize) / Float(g)
+        let ps = (strides[1].intValue, strides[2].intValue, strides[3].intValue)
         // Grid cells whose centre lies inside the box (in the letterboxed input).
         let gx0 = max(0, Int((box.0 / cell).rounded(.down))), gy0 = max(0, Int((box.1 / cell).rounded(.down)))
         let gx1 = min(g, Int((box.2 / cell).rounded(.up))), gy1 = min(g, Int((box.3 / cell).rounded(.up)))
@@ -102,11 +115,28 @@ final class Outliner {
                 guard cx >= box.0, cx <= box.2 else { continue }
                 var v: Float = 0
                 let base = gy * ps.1 + gx * ps.2
-                for k in 0 ..< 32 { v += weights[k] * Self.float(protos, k * ps.0 + base) }
+                for k in 0 ..< 32 { v += weights[k] * Float(p[k * ps.0 + base]) }
                 if v > 0 { bits[gy * g + gx] = true }
             }
         }
         return OutlineMask(width: g, height: g, bits: bits)
+    }
+
+    /// An empty frame in the camera's own format (BGRA, IOSurface backed), for warming the model up the way live
+    /// frames arrive.
+    static func cameraFormatBuffer(width: Int = 1920, height: Int = 1080) -> CVPixelBuffer? {
+        var pb: CVPixelBuffer?
+        let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                                    kCVPixelBufferMetalCompatibilityKey as String: true]
+        CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
+        return pb
+    }
+
+    /// One frame through this outliner (its own CIContext, letterbox, model and masks), in ms; nil if it failed.
+    func timeFrame(_ pb: CVPixelBuffer) -> Double? {
+        let t = CACurrentMediaTime()
+        guard outline(CIImage(cvPixelBuffer: pb)) != nil else { return nil }
+        return (CACurrentMediaTime() - t) * 1000
     }
 
     private static func float(_ a: MLMultiArray, _ i: Int) -> Float {

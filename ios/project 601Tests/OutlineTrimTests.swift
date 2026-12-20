@@ -134,8 +134,38 @@ struct OutlineTrimTests {
         #expect(r.merged == 1)
         #expect(r.by601 == 1)
         #expect(r.tooSmall == 1)
+        #expect(r.knownTo601 == 0 && r.tooBig == 0)
         #expect(r.forDescriber == [CGRect(x: 0.42, y: 0.42, width: 0.16, height: 0.16),
                                    CGRect(x: 0.6, y: 0.6, width: 0.3, height: 0.3)])
+    }
+
+    @Test func anOutlineThe601AlreadyCoversIsNotAskedEvenUnder05() {
+        // IoU about 0.4 with a 601 box of the same size: not the 601's by T3, but the team's usual rule says known,
+        // so the describer is not asked and the thing is not said twice.
+        let cup = CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2)
+        let outlineBox = outline(0.48, 0.4, 0.2, 0.2, score: 0.8)
+        #expect(!OutlineTrim.isSpotters(outlineBox.box, spotter: [cup]))
+        let r = OutlineTrim.run([outlineBox], spotter: [cup], frameWidth: 640, frameHeight: 640)
+        #expect(r.by601 == 0)
+        #expect(r.knownTo601 == 1)
+        #expect(r.forDescriber.isEmpty)
+    }
+
+    @Test func aSmallThingOnABig601BoxIsStillAsked() {
+        // A cup on a 601 table: the table box is far bigger, so the cup stays the describer's.
+        let table = CGRect(x: 0.0, y: 0.4, width: 1.0, height: 0.6)
+        let r = OutlineTrim.run([outline(0.4, 0.5, 0.1, 0.1, score: 0.8)], spotter: [table], frameWidth: 640, frameHeight: 640)
+        #expect(r.forDescriber.count == 1)
+    }
+
+    @Test func anOutlineOverSixTenthsOfTheFrameIsNotAsked() {
+        #expect(OutlineRules.maxArea == 0.6)
+        let wall = outline(0.0, 0.0, 0.9, 0.8, score: 0.9)      // 0.72 of the frame
+        let shelf = outline(0.05, 0.05, 0.75, 0.75, score: 0.8) // 0.5625: asked
+        let wallOnly = OutlineTrim.run([wall], spotter: [], frameWidth: 640, frameHeight: 640)
+        #expect(wallOnly.tooBig == 1 && wallOnly.forDescriber.isEmpty)
+        let shelfOnly = OutlineTrim.run([shelf], spotter: [], frameWidth: 640, frameHeight: 640)
+        #expect(shelfOnly.tooBig == 0 && shelfOnly.forDescriber.count == 1)
     }
 
     // MARK: Crop size and order
@@ -167,6 +197,23 @@ struct OutlineTrimTests {
 
 /// The live step down counts the outliner's time at QUALITY.
 struct OutlinerStepDownTests {
+    @Test func theSelfTestCapsASlowOutlinerPhoneAtFast() {
+        #expect(PhoneLevelRules.level(spotterFps: 29, describerSeconds: 0.25, outlinerMs: 480) == .fast)
+        #expect(PhoneLevelRules.level(spotterFps: 29, describerSeconds: 0.25, outlinerMs: 250) == .quality)
+        #expect(PhoneLevelRules.level(spotterFps: 29, describerSeconds: 0.25, outlinerMs: 60) == .quality)
+        #expect(PhoneLevelRules.level(spotterFps: 29, describerSeconds: 0.25, outlinerMs: nil) == .quality)
+        // Only QUALITY is capped: FAST and BASIC phones are unchanged.
+        #expect(PhoneLevelRules.level(spotterFps: 30, describerSeconds: 2.5, outlinerMs: 480) == .fast)
+        #expect(PhoneLevelRules.level(spotterFps: 10, describerSeconds: 0.25, outlinerMs: 480) == .basic)
+    }
+
+    @Test func anOldStoredResultWithoutTheOutlinerStillReads() throws {
+        let old = #"{"level":"quality","spotterFps":29,"describerSeconds":0.25,"appVersion":"1.5 (10)","osVersion":"26.2","date":0}"#
+        let r = try JSONDecoder().decode(PhoneSelfTestResult.self, from: Data(old.utf8))
+        #expect(r.level == .quality)
+        #expect(r.outlinerMs == nil)
+    }
+
     private func run(_ g: inout PhoneLevelGovernor, seconds: Double, fps: Double, outlinerMs: Double?,
                      from: Double = 0) -> [PhoneLevelGovernor.Step] {
         var steps: [PhoneLevelGovernor.Step] = []

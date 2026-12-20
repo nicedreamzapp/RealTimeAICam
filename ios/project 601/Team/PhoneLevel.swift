@@ -73,10 +73,12 @@ enum PhoneLevelRules {
     static let maxOutlinerMs = 250.0
 
     /// The level for the self-test's numbers. `describerSeconds` nil = no describer could be timed (no model on the
-    /// phone, or it failed): the 601 alone.
-    static func level(spotterFps: Double, describerSeconds: Double?) -> PhoneLevel {
+    /// phone, or it failed): the 601 alone. `outlinerMs`: one YOLOE frame, timed only when the rest says QUALITY;
+    /// over `maxOutlinerMs` caps the phone at FAST, so it doesn't step up to QUALITY and straight back down forever.
+    /// Nil = not timed (no outliner in this build): QUALITY runs with saliency.
+    static func level(spotterFps: Double, describerSeconds: Double?, outlinerMs: Double? = nil) -> PhoneLevel {
         guard spotterFps >= minSpotterFps, let s = describerSeconds, s > 0 else { return .basic }
-        if s <= qualityMaxDescriberSeconds { return .quality }
+        if s <= qualityMaxDescriberSeconds { return PhoneLevelGovernor.outlinerSlow(outlinerMs) ? .fast : .quality }
         if s <= fastMaxDescriberSeconds { return .fast }
         return .basic
     }
@@ -114,6 +116,8 @@ struct PhoneSelfTestResult: Codable, Equatable {
     /// Which model level answered (sharp, balanced...), and how long loading it took.
     var describerLevel: String?
     var describerLoadSeconds: Double?
+    /// One warm YOLOE frame in ms, timed only when the phone otherwise qualifies for QUALITY. Nil = not timed.
+    var outlinerMs: Double? = nil
     var appVersion: String
     var osVersion: String
     var date: Date

@@ -11,6 +11,7 @@ import UIKit
 ///    camera uses, a few times; frames a second from the median.
 /// 2. The describer: "what's this?" on a crop of the same photo (the display case), only when a vision model is
 ///    already on the phone; the first answer warms it up, the second is timed. Its answer time picks QUALITY, FAST or BASIC (PhoneLevelRules).
+/// 3. The outliner (YOLOE): one warm frame, only when 1 and 2 say QUALITY; too slow caps the phone at FAST.
 /// The result is stored and written to the team log.
 enum PhoneSelfTest {
     static let storeKey = "phoneSelfTest"
@@ -109,14 +110,20 @@ enum PhoneSelfTest {
             case let .timed(seconds, level, load): describer = (seconds, level, load)
             }
         }
+        // 3. The outliner, only when the phone otherwise qualifies for QUALITY: one warm frame on the same photo.
+        var outlinerMs: Double?
+        if PhoneLevelRules.level(spotterFps: fps, describerSeconds: describer?.seconds) == .quality {
+            outlinerMs = await Task.detached(priority: .userInitiated) { measureOutliner() }.value
+        }
         guard await fairMoment() else { return skipped("not a fair moment by the end") }
-        let result = PhoneSelfTestResult(
-            level: PhoneLevelRules.level(spotterFps: fps, describerSeconds: describer?.seconds),
+        var result = PhoneSelfTestResult(
+            level: PhoneLevelRules.level(spotterFps: fps, describerSeconds: describer?.seconds, outlinerMs: outlinerMs),
             spotterFps: (fps * 10).rounded() / 10,
             describerSeconds: describer.map { ($0.seconds * 100).rounded() / 100 },
             describerLevel: describer?.level,
             describerLoadSeconds: describer.map { ($0.load * 100).rounded() / 100 },
             appVersion: appVersion, osVersion: osVersion, date: Date())
+        result.outlinerMs = outlinerMs.map { $0.rounded() }
         let save = PhoneLevelRules.shouldSave(result)
         if save { stored = result }
         log(result, source: save ? "self-test" : "self-test (this session only, measured again next launch)",
@@ -129,6 +136,7 @@ enum PhoneSelfTest {
                                 "spotter_fps": r.spotterFps, "describer_s": r.describerSeconds ?? NSNull(),
                                 "describer_level": r.describerLevel ?? NSNull(),
                                 "describer_load_s": r.describerLoadSeconds ?? NSNull(),
+                                "outliner_ms": r.outlinerMs ?? NSNull(),
                                 "app": r.appVersion, "os": r.osVersion,
                                 "forced": PhoneLevels.shared.forcedLevel?.rawValue ?? NSNull()]
         if let tookSeconds { o["test_s"] = (tookSeconds * 100).rounded() / 100 }
@@ -156,6 +164,17 @@ enum PhoneSelfTest {
         }
         let median = times.sorted()[times.count / 2]
         return median > 0 ? 1 / median : nil
+    }
+
+    // MARK: - The outliner
+
+    /// One warm YOLOE frame (Outliner) on the bundled photo as a camera-sized frame, in ms; the first frame warms
+    /// it up and is not counted. Nil when there is no outliner in this build. The model is let go afterwards.
+    static func measureOutliner() -> Double? {
+        guard Outliner.isBundled, let photo = photo(), let frame = cameraSizedFrame(photo),
+              let outliner = Outliner() else { return nil }
+        _ = outliner.timeFrame(frame)
+        return outliner.timeFrame(frame)
     }
 
     private static func photo() -> CIImage? {

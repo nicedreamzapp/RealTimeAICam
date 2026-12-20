@@ -55,8 +55,13 @@ final class SpotterTeam: @unchecked Sendable {
     private var outlinerWanted = false
     private var outlinerLoading = false
     private var outlinerFailed = false
-    /// The outliner's time a frame, smoothed; nil until a frame after its warm-up.
+    /// The outliner's time a frame, smoothed; nil until the second live frame (the first is not counted).
     private var outlinerSeconds: Double?
+    private var outlinerFrames = 0
+    /// Outliner frames in a row that gave nothing; at `maxOutlineFailures` it is let go for the session.
+    private var outlineFailures = 0
+    static let maxOutlineFailures = 3
+    private var level: PhoneLevel = .basic
     /// Describer gap at QUALITY with the outliner (the 1.5 s default elsewhere): a room has about 5 things to name.
     static let outlinerMinGap: TimeInterval = 0.6
     /// The outliner runs at most once per this many of its own frame times, so it uses about a third of the time.
@@ -108,16 +113,24 @@ final class SpotterTeam: @unchecked Sendable {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-outlinerOff") { want = false }   // QUALITY with saliency, to compare
         #endif
+        self.level = level
         outlinerWanted = want
-        planner.centerOnly = level == .fast || want
-        planner.minGap = want ? Self.outlinerMinGap : TeamAskPlanner().minGap
         let load = want && outliner == nil && !outlinerLoading
         if load { outlinerLoading = true }
         let release = !want && outliner != nil
         if release { outliner = nil; outlinerSeconds = nil }
+        applyAskPace()
         lock.unlock()
         if release { TeamLog.log(["event": "outliner_release", "level": level.rawValue]) }
         if load { loadOutliner() }
+    }
+
+    /// Center first and the short describer gap only once the outliner is really running (not while it loads).
+    /// Call with the lock held.
+    private func applyAskPace() {
+        let outlining = outliner != nil
+        planner.centerOnly = level == .fast || outlining
+        planner.minGap = outlining ? Self.outlinerMinGap : TeamAskPlanner().minGap
     }
 
     /// The outliner's time a frame in ms while it runs (for the live step down), else nil. Any thread.
@@ -134,17 +147,16 @@ final class SpotterTeam: @unchecked Sendable {
             let started = Self.now()
             let made = Outliner()
             let loaded = Self.now()
-            if let made {
-                let blank = CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5)).cropped(to: CGRect(x: 0, y: 0, width: 1280, height: 720))
-                _ = made.outline(blank)
-            }
+            // Warm up on a frame in the camera's own format, through the outliner's own context, as live frames run.
+            if let made, let pb = Outliner.cameraFormatBuffer() { _ = made.timeFrame(pb) }
             let warm = Self.now() - loaded
             guard let self else { return }
             lock.lock()
             outlinerLoading = false
             let keep = made != nil && outlinerWanted && running
-            if keep { outliner = made; outlinerSeconds = nil }
+            if keep { outliner = made; outlinerSeconds = nil; outlinerFrames = 0; outlineFailures = 0 }
             if made == nil { outlinerFailed = true }   // no model on this build: saliency for the session
+            applyAskPace()
             lock.unlock()
             TeamLog.log(["event": "outliner_load", "ok": made != nil, "kept": keep,
                          "load_s": ((loaded - started) * 100).rounded() / 100, "warm_ms": Int((warm * 1000).rounded())])
@@ -193,12 +205,25 @@ final class SpotterTeam: @unchecked Sendable {
         var salient: [CGRect] = []
         if let outliner {
             let img = oriented(pb, orientation)
-            guard let got = outliner.outline(img) else {
-                TeamLog.log(["event": "outline_failed"])
-                return
+            if let got = outliner.outline(img) {
+                outlined = (got.selected, got.raw, Int(img.extent.width), Int(img.extent.height))
+                lock.lock(); outlineFailures = 0; lock.unlock()
+            } else {
+                // Three empty frames in a row: let YOLOE go for the session; saliency from this frame on.
+                lock.lock()
+                outlineFailures += 1
+                let failures = outlineFailures
+                let giveUp = failures >= Self.maxOutlineFailures && self.outliner != nil
+                if giveUp {
+                    self.outliner = nil; outlinerSeconds = nil; outlinerFailed = true; outlinerWanted = false
+                    applyAskPace()
+                }
+                lock.unlock()
+                TeamLog.log(["event": "outline_failed", "in_a_row": failures, "gave_up": giveUp])
+                if !giveUp { return }
             }
-            outlined = (got.selected, got.raw, Int(img.extent.width), Int(img.extent.height))
-        } else {
+        }
+        if outlined == nil {
             let request = VNGenerateObjectnessBasedSaliencyImageRequest()
             let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: orientation, options: [:])
             guard (try? handler.perform([request])) != nil,
@@ -214,13 +239,17 @@ final class SpotterTeam: @unchecked Sendable {
         let candidates: [CGRect]
         var trimmed: OutlineTrim.Result?
         if let outlined {
-            if self.outliner != nil { outlinerSeconds = outlinerSeconds.map { $0 * 0.7 + elapsed * 0.3 } ?? elapsed }
+            if self.outliner != nil {
+                // The first live frame is not counted (it can still be slow after the warm-up).
+                outlinerFrames += 1
+                if outlinerFrames > 1 { outlinerSeconds = outlinerSeconds.map { $0 * 0.7 + elapsed * 0.3 } ?? elapsed }
+            }
             var r = OutlineTrim.run(outlined.selected, spotter: spotter, frameWidth: outlined.width, frameHeight: outlined.height)
             r.raw = outlined.raw
             trimmed = r
             candidates = r.forDescriber
-            // An outline the 601 now sits on is the 601's (T3): forget it as an unknown.
-            tracker.drop { OutlineTrim.isSpotters($0, spotter: spotter) }
+            // An unknown the 601 now sits on is the 601's: forget it (same rule as the saliency path).
+            tracker.drop { TeamGeometry.isKnown($0, spotter: spotter) }
         } else {
             candidates = TeamGeometry.unknownCandidates(salient: salient, spotter: spotter)
             tracker.drop { TeamGeometry.isKnown($0, spotter: spotter) }
@@ -236,7 +265,8 @@ final class SpotterTeam: @unchecked Sendable {
         if let r = trimmed {
             TeamLog.log(["event": "outline", "turned": turned, "ms": Int(saliencyMs.rounded()), "raw": r.raw,
                          "selected": r.selected, "low_score": r.lowScore, "merged": r.merged, "by_601": r.by601,
-                         "too_small": r.tooSmall, "for_describer": r.forDescriber.count,
+                         "too_small": r.tooSmall, "known_to_601": r.knownTo601, "too_big": r.tooBig,
+                         "for_describer": r.forDescriber.count,
                          "boxes": r.forDescriber.prefix(12).map { TeamLog.box($0) }, "tracks": tracks.count,
                          "stable": stable.count, "spotter": spotter.count])
         } else {

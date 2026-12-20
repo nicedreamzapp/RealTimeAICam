@@ -75,6 +75,8 @@ enum OutlineRules {
     static let spotterIoU: CGFloat = 0.5
     /// The describer's crop (box + 15% margin) under this many pixels on a side is never asked (the app's rule).
     static let minCropPixels: CGFloat = 48
+    /// An outline over this share of the frame (a wall, the floor) is never asked: the saliency path's cap.
+    static let maxArea: CGFloat = 0.6
 }
 
 enum OutlineTrim {
@@ -92,6 +94,11 @@ enum OutlineTrim {
         var by601 = 0
         /// Too small to crop for the describer.
         var tooSmall = 0
+        /// Under the 0.5 rule but still on a 601 box by the team's usual rule (TeamGeometry.isKnown): not asked, so
+        /// one thing is never said twice, once by the 601 and once by the describer.
+        var knownTo601 = 0
+        /// Over 0.6 of the frame.
+        var tooBig = 0
         /// Left for the describer, nearest the middle first.
         var forDescriber: [CGRect] = []
     }
@@ -152,7 +159,8 @@ enum OutlineTrim {
         return boxes.sorted { d($0) != d($1) ? d($0) < d($1) : TeamGeometry.area($0) > TeamGeometry.area($1) }
     }
 
-    /// The whole recipe on one outliner frame: select, T4, T2, T3, crop size, center first.
+    /// The whole recipe on one outliner frame: select, T4, T2, crop size, T3, then (app rules, so nothing is said
+    /// twice and no wall is asked) anything the 601 already covers and anything over 0.6 of the frame, center first.
     static func run(_ raw: [Outline], spotter: [CGRect], frameWidth: Int, frameHeight: Int) -> Result {
         var r = Result()
         let floored = raw.filter { $0.score >= OutlineRules.floorScore }
@@ -167,6 +175,8 @@ enum OutlineTrim {
             // trim.py checks the crop size first (an outline too small to crop was never asked or swapped).
             if !croppable(o.box, frameWidth: frameWidth, frameHeight: frameHeight) { r.tooSmall += 1; continue }
             if isSpotters(o.box, spotter: spotter) { r.by601 += 1; continue }
+            if TeamGeometry.isKnown(o.box, spotter: spotter) { r.knownTo601 += 1; continue }
+            if TeamGeometry.area(o.box) > OutlineRules.maxArea { r.tooBig += 1; continue }
             left.append(o.box)
         }
         r.forDescriber = centerFirst(left)
