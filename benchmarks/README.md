@@ -1,10 +1,12 @@
 # How we pick the AI model for RealTime AI Cam
 
-> **Living document.** Last updated 2026-12-14. Current app versions: iPhone 1.4.4 and Android 1.30, both live in the stores. This page changes every release; see the [changelog](#changelog) at the bottom.
+> **Living document.** Last updated 2026-12-20. Current app versions: iPhone 1.4.4 and Android 1.30, both live in the stores. This page changes every release; see the [changelog](#changelog) at the bottom.
 
 **Summary.** We tested Liquid AI's new LFM3 vision models against the app's own 0.8B model on 27 photos of the things blind users point a phone at, judged blind with a safety-weighted rubric. LFM3-Omni-2B, as Liquid released it, was the most accurate and missed the fewest hazards, so it now replaces our old model in both apps at 735 MB. Fine-tuning it with our own data made it worse, and phones differ so much in speed that the app will soon pick its own model level per phone.
 
 Raw scores and timings are in [`results/`](results/); photo credits are in [`photo-sources.md`](photo-sources.md).
+
+**Newest tests (2026-12-20):** how the iPhone app names things its 601-class spotter does not know, and how each phone picks its own level, are on their own page: [Naming more of the room: the team tests](team-tests.md).
 
 ## The question
 
@@ -199,6 +201,9 @@ Everything behind the tables above, as plain CSV and JSON in [`results/`](result
 | [developer-everyday-20.json](results/developer-everyday-20.json) | Totals only for the 20 private everyday photos, plus the phone re-check |
 | [phone-speeds.csv](results/phone-speeds.csv) | Measured tap-to-answer times on real phones |
 | [levels.csv](results/levels.csv) | The four model levels the app will offer |
+| [team-photo-replay.csv](results/team-photo-replay.csv) | Team photo replay, outline test and trim, per room ([team tests](team-tests.md)) |
+| [team-phone-levels.csv](results/team-phone-levels.csv) | Phone self-test numbers and the level each phone picked |
+| [team-room-walk-2026-12-20.json](results/team-room-walk-2026-12-20.json) | Totals from the iPhone 18 Pro Max room walk, not scored against the room |
 
 Scores are only comparable inside the same round (judges drift 2 to 5 points between rounds). Timings marked "mac" come from a Mac running the same settings as the apps.
 
@@ -206,6 +211,7 @@ Scores are only comparable inside the same round (judges drift 2 to 5 points bet
 
 Newest first. Every app release that changes the model, its settings or the speed check adds an entry here.
 
+- **2026-12-20.** Added [the team tests](team-tests.md): photo replay of the spotter plus describer team, the YOLOE-26s outliner and its trim, the phone self-test (QUALITY, FAST, BASIC) and a live room walk on the iPhone 18 Pro Max. These are on the `hybrid-team` branch and not in a store build yet.
 - **2026-10-30.** First published. Initial model comparison of Liquid LFM2.5 and LFM3 against our own Vision Narrator 0.8B and a Qwen3.5-2B fair fight. LFM3-Omni-2B chosen, as released, at 735 MB (Balanced). iPhone 1.3.6 is in App Store review with it; the Android release (1.23) is pending. A model picker that lets each phone choose Sharp, Clear, Balanced or Quick is coming next.
 
 ## What comes next

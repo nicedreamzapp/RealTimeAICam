@@ -1,0 +1,7 @@
+photo_set,photos,variant,describer_calls_per_room,right_per_room,wrong_per_room,unsure_per_room,oiv7_boxes_named_right,oiv7_boxes_total
+main,45,A today's team (601 + saliency + describer),0.73,0.49,0.13,0.11,10,457
+main,45,B YOLOE-26s outlines every thing + describer (box crop),10.2,6.93,3.00,0.29,252,457
+main,45,C YOLOE-26s outlines every thing + describer (outline-only crop),10.2,5.93,3.42,0.87,198,457
+main,45,COMBO B trimmed (merge parts and doubles + 601 names its own + score cut 0.3),5.3,5.27,1.53,0.07,222,457
+held-out,40,B YOLOE-26s outlines every thing + describer (box crop),10.2,5.97,3.90,0.28,143,372
+held-out,40,COMBO B trimmed (same rules picked on the 45),4.5,3.77,2.12,0.12,127,372

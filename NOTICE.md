@@ -17,6 +17,7 @@ different name and icon.
 ## Third-party work
 
 - **YOLOv8** by Ultralytics, licensed under AGPL-3.0: https://github.com/ultralytics/ultralytics
+- **YOLOE** (YOLOE-26s and YOLOE-11s prompt-free, `ios/project 601/yoloe26s_pf.mlpackage` and `yoloe11s_pf.mlpackage`) by Ultralytics, based on YOLOE by THU-MIG, licensed under AGPL-3.0: https://github.com/ultralytics/ultralytics. Converted to Core ML by Nice Dreamz LLC.
 - **Open Images Dataset V7** by Google, licensed under CC BY 4.0:
   https://storage.googleapis.com/openimages/web/index.html
 - **LFM3-Omni-2B** by Liquid AI, Inc., the What's this? vision model (iOS 1.3.6 and Android 1.23

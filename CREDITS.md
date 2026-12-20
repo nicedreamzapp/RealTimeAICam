@@ -9,6 +9,7 @@ None of this starts from scratch. Here's whose work this is built on, and under 
 | 🍎 [Core ML](https://developer.apple.com/documentation/coreml) + Vision | Runs it all on-device | Apple | Apple SDK terms |
 | 💧 [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B) | The What's this? vision model, untrained, shrunk to GGUF IQ2_XS + Q4_K_M | Liquid AI | LFM Open License v1.0 |
 | 🦙 [llama.cpp](https://github.com/ggml-org/llama.cpp) | Runs the vision model on the phone | ggml-org | MIT |
+| 🧩 [YOLOE](https://github.com/ultralytics/ultralytics) (`yoloe26s_pf.mlpackage`, `yoloe11s_pf.mlpackage`) | Prompt-free outliners: YOLOE-26s traces every thing in view for the Object Detection team at QUALITY, YOLOE-11s helps Help Me Aim. Converted to Core ML | Ultralytics; original YOLOE by THU-MIG | **AGPL-3.0** |
 | 💵 Live Cam money reader (`ios/MoneyModels`) | Counts and reads US bills: a YOLO26n-OBB detector and a YOLO26n-cls classifier, fine-tuned from [Ultralytics](https://github.com/ultralytics/ultralytics) weights | Ultralytics (base models) | **AGPL-3.0** |
 | 🏛️ [uscurrency.gov](https://www.uscurrency.gov/denominations) note images | Textures for the money reader's synthetic training pictures | U.S. Currency Education Program, Federal Reserve Board | US government work (17 U.S.C. 105) |
 | 🌄 [Poly Haven](https://polyhaven.com) | HDRIs and surfaces for those pictures | Poly Haven | CC0 |

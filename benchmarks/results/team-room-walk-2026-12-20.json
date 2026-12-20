@@ -1,0 +1,43 @@
+{
+ "date": "2026-12-20",
+ "phone": "iPhone 18 Pro Max",
+ "ios": "27.2",
+ "app": "1.4.4 (54)",
+ "level": "QUALITY, with the YOLOE-26s outliner",
+ "length_minutes": 6.5,
+ "scored_against_the_room": false,
+ "describer_answers": 15,
+ "spoken_names": [
+  "shelf",
+  "shelf",
+  "shelf",
+  "shoes on floor",
+  "speaker",
+  "wooden wall",
+  "scented candle",
+  "vase",
+  "framed picture",
+  "plastic bag",
+  "photo frame",
+  "black container",
+  "blanket"
+ ],
+ "left_silent": [
+  "Wall",
+  "Curved white object"
+ ],
+ "describer_answer_seconds": {
+  "min": 0.21,
+  "max": 0.32
+ },
+ "outliner_ms_per_frame": {
+  "frames": 1042,
+  "median": 110,
+  "max": 415
+ },
+ "outliner_first_load_s": 14.1,
+ "outliner_warm_up_ms": 53,
+ "camera_fps_median": 28,
+ "thermal_state": "0 (nominal) throughout",
+ "stepped_down_from_quality": false
+}
