@@ -15,7 +15,8 @@ enum PhoneLevel: String, Codable, CaseIterable, Comparable {
     case basic
     /// The 601 at full speed; the describer is asked only about the ONE unknown nearest the middle of the screen.
     case fast
-    /// The whole team: every unknown thing is asked about.
+    /// The whole team: YOLOE outlines every thing (Outliner, OutlineTrim), the 601 names its own, and the describer
+    /// names the rest, nearest the middle first. Saliency stands in while YOLOE loads.
     case quality
 
     private var rank: Int {
@@ -66,6 +67,10 @@ enum PhoneLevelRules {
     /// Each step down for a slow 601 (not heat) this session doubles the wait before stepping back up, up to this:
     /// when the team itself is what slows the 601, the level must not flip every minute and lose every name.
     static let maxStepUpAfter: TimeInterval = 960
+    /// QUALITY's outliner (YOLOE, see Outliner) taking longer than this a frame counts as slow, like the 601 under
+    /// 20 fps: for `stepDownAfter` seconds and the level drops to FAST, which never loads it. The iPhone 12 takes
+    /// about 480 ms (it never reaches QUALITY anyway); new phones a small fraction of this.
+    static let maxOutlinerMs = 250.0
 
     /// The level for the self-test's numbers. `describerSeconds` nil = no describer could be timed (no model on the
     /// phone, or it failed): the 601 alone.
@@ -151,13 +156,19 @@ struct PhoneLevelGovernor {
 
     static func isHot(_ t: ProcessInfo.ThermalState) -> Bool { t == .serious || t == .critical }
 
-    /// One reading: the spotter's frames a second and the thermal state. Returns the step taken, if any.
-    mutating func update(now: TimeInterval, spotterFps fps: Double, thermal: ProcessInfo.ThermalState) -> Step? {
+    /// Whether the outliner's time a frame is too slow for QUALITY (nil = it isn't running).
+    static func outlinerSlow(_ ms: Double?) -> Bool { (ms ?? 0) > PhoneLevelRules.maxOutlinerMs }
+
+    /// One reading: the spotter's frames a second, the thermal state, and at QUALITY the outliner's time a frame
+    /// (nil when it isn't running). Returns the step taken, if any.
+    mutating func update(now: TimeInterval, spotterFps fps: Double, thermal: ProcessInfo.ThermalState,
+                         outlinerMs: Double? = nil) -> Step? {
         if let last = lastFeed, now - last > maxFeedGap { badSince = nil; goodSince = nil }
         lastFeed = now
 
-        let bad = Self.isHot(thermal) || fps < PhoneLevelRules.stepDownFps
-        let good = !Self.isHot(thermal) && fps > PhoneLevelRules.stepUpFps
+        let slowOutliner = level == .quality && Self.outlinerSlow(outlinerMs)
+        let bad = Self.isHot(thermal) || fps < PhoneLevelRules.stepDownFps || slowOutliner
+        let good = !Self.isHot(thermal) && fps > PhoneLevelRules.stepUpFps && !slowOutliner
         if bad { badSince = badSince ?? now } else { badSince = nil }
         if good { goodSince = goodSince ?? now } else { goodSince = nil }
 
@@ -216,11 +227,11 @@ final class PhoneLevels: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// One reading from the camera. Steps are written to the team log.
-    func feed(spotterFps: Double, thermal: ProcessInfo.ThermalState, now: TimeInterval) {
+    /// One reading from the camera (and, at QUALITY, the outliner's time a frame). Steps are written to the team log.
+    func feed(spotterFps: Double, thermal: ProcessInfo.ThermalState, now: TimeInterval, outlinerMs: Double? = nil) {
         lock.lock()
         guard forced == nil, !testing, var g = governor else { lock.unlock(); return }
-        let step = g.update(now: now, spotterFps: spotterFps, thermal: thermal)
+        let step = g.update(now: now, spotterFps: spotterFps, thermal: thermal, outlinerMs: outlinerMs)
         governor = g
         let ceiling = g.ceiling
         lock.unlock()
@@ -230,6 +241,7 @@ final class PhoneLevels: @unchecked Sendable {
         case let .up(l): ("up", l)
         }
         TeamLog.log(["event": "phone_level_step", "dir": dir, "level": to.rawValue, "ceiling": ceiling.rawValue,
-                     "spotter_fps": (spotterFps * 10).rounded() / 10, "thermal": thermal.rawValue])
+                     "spotter_fps": (spotterFps * 10).rounded() / 10, "thermal": thermal.rawValue,
+                     "outliner_ms": outlinerMs.map { $0.rounded() as Any } ?? NSNull()])
     }
 }

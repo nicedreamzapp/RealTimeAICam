@@ -980,8 +980,10 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
             DispatchQueue.main.async { self.framesPerSecond = fps }
             // The phone level's live watch. Frames this view skips on purpose when warm (processEveryNFrames) are
             // not the phone falling behind, so the reading is the rate the 601 keeps up with.
+            // At QUALITY the outliner's own time counts too: a phone that can't keep up with YOLOE drops to FAST.
             PhoneLevels.shared.feed(spotterFps: fps * Double(processEveryNFrames),
-                                    thermal: ProcessInfo.processInfo.thermalState, now: timestamp)
+                                    thermal: ProcessInfo.processInfo.thermalState, now: timestamp,
+                                    outlinerMs: currentTeam()?.outlinerMs)
             #if DEBUG
             if timestamp - fpsLoggedAt >= 2 {
                 fpsLoggedAt = timestamp
@@ -1034,7 +1036,7 @@ class CameraViewModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
                 detections = spotterDetections
             }
         }
-        team?.setCenterOnly(level == .fast)
+        team?.setLevel(level)
         return team
     }
 

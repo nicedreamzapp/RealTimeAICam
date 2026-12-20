@@ -17,6 +17,11 @@ import Vision
 /// 5. With "Save new objects to teach the camera" on (off by default), the crop and its name are kept on the
 ///    phone (TeachingExamples).
 ///
+/// At QUALITY (PhoneLevel) step 1 is YOLOE instead (Outliner): it outlines every thing, the 12/19 photo test's trim
+/// rules (OutlineTrim) drop low scores and parts, the 601 keeps what it already names, and the rest go to the
+/// describer nearest the middle first. YOLOE loads only at QUALITY, runs on a throttled cadence on this queue (never
+/// the spotter's), and is let go when the level steps down; saliency stands in while it loads.
+///
 /// No vision model or a language other than English for object names: the team stays out of the way and Object
 /// Detection is exactly the spotter it was. A model that fails is tried again after a pause.
 final class SpotterTeam: @unchecked Sendable {
@@ -45,6 +50,17 @@ final class SpotterTeam: @unchecked Sendable {
     private var tracker = UnknownTracker()
     private var planner = TeamAskPlanner()
     private var usedDescriber = false
+    // QUALITY's outliner (YOLOE). Loaded on its own queue when wanted, nil otherwise.
+    private var outliner: Outliner?
+    private var outlinerWanted = false
+    private var outlinerLoading = false
+    private var outlinerFailed = false
+    /// The outliner's time a frame, smoothed; nil until a frame after its warm-up.
+    private var outlinerSeconds: Double?
+    /// Describer gap at QUALITY with the outliner (the 1.5 s default elsewhere): a room has about 5 things to name.
+    static let outlinerMinGap: TimeInterval = 0.6
+    /// The outliner runs at most once per this many of its own frame times, so it uses about a third of the time.
+    static let outlinerDuty = 3.0
     private var generation = 0
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let store: TeachingExamples
@@ -69,22 +85,70 @@ final class SpotterTeam: @unchecked Sendable {
     func offer(_ pixelBuffer: CVPixelBuffer, isPortrait: Bool) {
         let t = Self.now()
         lock.lock()
-        guard running, !busy, t - lastCheck >= 1 / checksPerSecond else { lock.unlock(); return }
+        let interval = outliner != nil ? max(1 / checksPerSecond, Self.outlinerDuty * (outlinerSeconds ?? 0)) : 1 / checksPerSecond
+        guard running, !busy, t - lastCheck >= interval else { lock.unlock(); return }
         if ProcessInfo.processInfo.thermalState == .critical { lock.unlock(); return }   // rest when very hot
         busy = true
         lastCheck = t
         let gen = generation
+        let outliner = outliner
         lock.unlock()
         let box = PixelBox(buffer: pixelBuffer)
         queue.async { [self] in
-            check(box.buffer, isPortrait: isPortrait, generation: gen)
+            check(box.buffer, isPortrait: isPortrait, generation: gen, outliner: outliner)
             lock.lock(); busy = false; lock.unlock()
         }
     }
 
-    /// PhoneLevel.fast: ask only about the unknown nearest the middle of the screen. Any thread.
-    func setCenterOnly(_ on: Bool) {
-        lock.lock(); planner.centerOnly = on; lock.unlock()
+    /// The phone's level now (PhoneLevels). FAST asks about the unknown nearest the middle first; QUALITY loads the
+    /// outliner (and asks nearest the middle first too); anything below QUALITY lets the outliner go. Any thread.
+    func setLevel(_ level: PhoneLevel) {
+        lock.lock()
+        var want = level == .quality && running && !outlinerFailed && Outliner.isBundled
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-outlinerOff") { want = false }   // QUALITY with saliency, to compare
+        #endif
+        outlinerWanted = want
+        planner.centerOnly = level == .fast || want
+        planner.minGap = want ? Self.outlinerMinGap : TeamAskPlanner().minGap
+        let load = want && outliner == nil && !outlinerLoading
+        if load { outlinerLoading = true }
+        let release = !want && outliner != nil
+        if release { outliner = nil; outlinerSeconds = nil }
+        lock.unlock()
+        if release { TeamLog.log(["event": "outliner_release", "level": level.rawValue]) }
+        if load { loadOutliner() }
+    }
+
+    /// The outliner's time a frame in ms while it runs (for the live step down), else nil. Any thread.
+    var outlinerMs: Double? {
+        lock.lock(); defer { lock.unlock() }
+        guard outliner != nil, let s = outlinerSeconds else { return nil }
+        return s * 1000
+    }
+
+    /// Loads YOLOE off every camera queue, with one warm-up frame so the first live frame isn't timed cold (the
+    /// first load on a phone can take over a minute while Core ML prepares the model).
+    private func loadOutliner() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let started = Self.now()
+            let made = Outliner()
+            let loaded = Self.now()
+            if let made {
+                let blank = CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5)).cropped(to: CGRect(x: 0, y: 0, width: 1280, height: 720))
+                _ = made.outline(blank)
+            }
+            let warm = Self.now() - loaded
+            guard let self else { return }
+            lock.lock()
+            outlinerLoading = false
+            let keep = made != nil && outlinerWanted && running
+            if keep { outliner = made; outlinerSeconds = nil }
+            if made == nil { outlinerFailed = true }   // no model on this build: saliency for the session
+            lock.unlock()
+            TeamLog.log(["event": "outliner_load", "ok": made != nil, "kept": keep,
+                         "load_s": ((loaded - started) * 100).rounded() / 100, "warm_ms": Int((warm * 1000).rounded())])
+        }
     }
 
     /// Leaving Object Detection or the camera paused: forget every unknown and any answer still on its way.
@@ -98,7 +162,7 @@ final class SpotterTeam: @unchecked Sendable {
     }
 
     func stop() {
-        lock.lock(); running = false; lock.unlock()
+        lock.lock(); running = false; outlinerWanted = false; outliner = nil; outlinerSeconds = nil; lock.unlock()
         reset()
         releaseDescriber()
     }
@@ -115,7 +179,7 @@ final class SpotterTeam: @unchecked Sendable {
 
     private struct PixelBox: @unchecked Sendable { let buffer: CVPixelBuffer }
 
-    private func check(_ pb: CVPixelBuffer, isPortrait: Bool, generation gen: Int) {
+    private func check(_ pb: CVPixelBuffer, isPortrait: Bool, generation gen: Int, outliner: Outliner?) {
         let started = Self.now()
         // Every way the phone is held: look at the same picture the 601 looks at (FrameSpace). When the 601 turns
         // the frame a quarter clockwise, so do we (`.right`), so both sets of boxes share one space and the crop
@@ -123,18 +187,44 @@ final class SpotterTeam: @unchecked Sendable {
         let turned = FrameSpace.needsQuarterTurn(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb),
                                                  isPortrait: isPortrait)
         let orientation: CGImagePropertyOrientation = turned ? .right : .up
-        let request = VNGenerateObjectnessBasedSaliencyImageRequest()
-        let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: orientation, options: [:])
-        guard (try? handler.perform([request])) != nil,
-              let observation = request.results?.first else { return }
-        let salient = (observation.salientObjects ?? []).map { TeamGeometry.fromVision($0.boundingBox) }
-        let saliencyMs = (Self.now() - started) * 1000
+
+        // QUALITY: YOLOE outlines every thing, then the photo test's trims. Otherwise Apple's saliency.
+        var outlined: (selected: [Outline], raw: Int, width: Int, height: Int)?
+        var salient: [CGRect] = []
+        if let outliner {
+            let img = oriented(pb, orientation)
+            guard let got = outliner.outline(img) else {
+                TeamLog.log(["event": "outline_failed"])
+                return
+            }
+            outlined = (got.selected, got.raw, Int(img.extent.width), Int(img.extent.height))
+        } else {
+            let request = VNGenerateObjectnessBasedSaliencyImageRequest()
+            let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: orientation, options: [:])
+            guard (try? handler.perform([request])) != nil,
+                  let observation = request.results?.first else { return }
+            salient = (observation.salientObjects ?? []).map { TeamGeometry.fromVision($0.boundingBox) }
+        }
+        let elapsed = Self.now() - started
+        let saliencyMs = elapsed * 1000
 
         lock.lock()
         guard gen == generation else { lock.unlock(); return }
         let spotter = spotterBoxes
-        let candidates = TeamGeometry.unknownCandidates(salient: salient, spotter: spotter)
-        tracker.drop { TeamGeometry.isKnown($0, spotter: spotter) }
+        let candidates: [CGRect]
+        var trimmed: OutlineTrim.Result?
+        if let outlined {
+            if self.outliner != nil { outlinerSeconds = outlinerSeconds.map { $0 * 0.7 + elapsed * 0.3 } ?? elapsed }
+            var r = OutlineTrim.run(outlined.selected, spotter: spotter, frameWidth: outlined.width, frameHeight: outlined.height)
+            r.raw = outlined.raw
+            trimmed = r
+            candidates = r.forDescriber
+            // An outline the 601 now sits on is the 601's (T3): forget it as an unknown.
+            tracker.drop { OutlineTrim.isSpotters($0, spotter: spotter) }
+        } else {
+            candidates = TeamGeometry.unknownCandidates(salient: salient, spotter: spotter)
+            tracker.drop { TeamGeometry.isKnown($0, spotter: spotter) }
+        }
         tracker.update(with: candidates)
         let tracks = tracker.tracks
         let stable = tracker.visible()
@@ -143,8 +233,16 @@ final class SpotterTeam: @unchecked Sendable {
         if let ask { planner.began(ask.id); tracker.markAsked(ask.id); usedDescriber = true }
         lock.unlock()
 
-        TeamLog.log(["event": "check", "turned": turned, "salient": salient.count, "unknown": candidates.count, "tracks": tracks.count,
-                     "stable": stable.count, "spotter": spotter.count, "ms": Int(saliencyMs.rounded())])
+        if let r = trimmed {
+            TeamLog.log(["event": "outline", "turned": turned, "ms": Int(saliencyMs.rounded()), "raw": r.raw,
+                         "selected": r.selected, "low_score": r.lowScore, "merged": r.merged, "by_601": r.by601,
+                         "too_small": r.tooSmall, "for_describer": r.forDescriber.count,
+                         "boxes": r.forDescriber.prefix(12).map { TeamLog.box($0) }, "tracks": tracks.count,
+                         "stable": stable.count, "spotter": spotter.count])
+        } else {
+            TeamLog.log(["event": "check", "turned": turned, "salient": salient.count, "unknown": candidates.count, "tracks": tracks.count,
+                         "stable": stable.count, "spotter": spotter.count, "ms": Int(saliencyMs.rounded())])
+        }
         publish(stable, generation: gen)
 
         if let ask {
@@ -154,13 +252,14 @@ final class SpotterTeam: @unchecked Sendable {
                 return
             }
             let proof = TeamLog.proofWanted ? fullImage(pb, orientation: orientation) : nil
-            askDescriber(about: ask, crop: crop, proofFrame: proof, spotter: spotter, generation: gen)
+            askDescriber(about: ask, crop: crop, proofFrame: proof, spotter: spotter, generation: gen,
+                         via: trimmed != nil ? "outline" : "saliency")
         }
     }
 
     private func askDescriber(about track: UnknownTracker.Track, crop: CGImage, proofFrame: CGImage?,
-                              spotter: [CGRect], generation gen: Int) {
-        TeamLog.log(["event": "ask", "track": String(track.id.uuidString.prefix(8)),
+                              spotter: [CGRect], generation gen: Int, via: String) {
+        TeamLog.log(["event": "ask", "via": via, "track": String(track.id.uuidString.prefix(8)),
                      "box": TeamLog.box(track.rect), "crop": "\(crop.width)x\(crop.height)"])
         Task.detached(priority: .utility) { [self] in
             let reply = await OnDeviceVisionNarrator.shared.nameObject(crop)
@@ -190,7 +289,7 @@ final class SpotterTeam: @unchecked Sendable {
                 if let name, store.isEnabled, let jpeg = Self.jpeg(crop) {
                     saved = store.save(jpeg: jpeg, name: name, box: track.rect, level: reply.level)?.lastPathComponent
                 }
-                TeamLog.log(["event": "answer", "track": String(track.id.uuidString.prefix(8)), "raw": reply.answer,
+                TeamLog.log(["event": "answer", "via": via, "track": String(track.id.uuidString.prefix(8)), "raw": reply.answer,
                              "name": name ?? NSNull(), "seconds": (reply.seconds * 100).rounded() / 100,
                              "level": reply.level, "still_there": stillThere, "save_on": store.isEnabled,
                              "saved": saved ?? NSNull()])
