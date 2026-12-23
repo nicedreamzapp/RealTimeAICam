@@ -1,4 +1,5 @@
 import CoreImage
+import CoreMotion
 import CoreVideo
 import Foundation
 import ImageIO
@@ -62,10 +63,6 @@ final class SpotterTeam: @unchecked Sendable {
     private var outlineFailures = 0
     static let maxOutlineFailures = 3
     private var level: PhoneLevel = .basic
-    /// Describer gap at QUALITY with the outliner (the 1.5 s default elsewhere): a room has about 5 things to name.
-    static let outlinerMinGap: TimeInterval = 0.6
-    /// The outliner runs at most once per this many of its own frame times, so it uses about a third of the time.
-    static let outlinerDuty = 3.0
     private var generation = 0
     /// The whole frame's look on the last check, to notice the phone turning to a new view.
     private var lastSceneLook: Look?
@@ -106,7 +103,11 @@ final class SpotterTeam: @unchecked Sendable {
     func offer(_ pixelBuffer: CVPixelBuffer, isPortrait: Bool) {
         let t = Self.now()
         lock.lock()
-        let interval = outliner != nil ? max(1 / checksPerSecond, Self.outlinerDuty * (outlinerSeconds ?? 0)) : 1 / checksPerSecond
+        // QUALITY on a cool phone: up to 5 checks a second, the outliner at most half the time (TeamPace).
+        let interval = level == .quality
+            ? TeamPace.checkInterval(level: level, outlinerSeconds: outliner != nil ? (outlinerSeconds ?? 0) : nil,
+                                     thermal: ProcessInfo.processInfo.thermalState)
+            : 1 / checksPerSecond
         guard running, !busy, t - lastCheck >= interval else { lock.unlock(); return }
         if ProcessInfo.processInfo.thermalState == .critical { lock.unlock(); return }   // rest when very hot
         busy = true
@@ -142,7 +143,9 @@ final class SpotterTeam: @unchecked Sendable {
         let release = !want && outliner != nil
         if release { outliner = nil; outlinerSeconds = nil }
         applyAskPace()
+        let gyro = level == .quality && running
         lock.unlock()
+        setGyro(gyro)
         if release { TeamLog.log(["event": "outliner_release", "level": level.rawValue]) }
         if load { loadOutliner() }
     }
@@ -152,7 +155,29 @@ final class SpotterTeam: @unchecked Sendable {
     private func applyAskPace() {
         let outlining = outliner != nil
         planner.centerOnly = level == .fast || outlining
-        planner.minGap = outlining ? Self.outlinerMinGap : TeamAskPlanner().minGap
+        planner.newestNearMiddleFirst = level == .quality
+        planner.minGap = TeamPace.minGap(level: level, outlining: outlining, thermal: ProcessInfo.processInfo.thermalState)
+        tracker.stableHits = TeamPace.stableHits(level: level)
+    }
+
+    // MARK: - Held steady (gyro, QUALITY only)
+
+    private let motion = CMMotionManager()
+    private var gyroOn = false
+
+    /// The gyro runs only while the team is at QUALITY (its pull mode: no callbacks, just the latest reading).
+    private func setGyro(_ on: Bool) {
+        DispatchQueue.main.async { [self] in
+            guard on != gyroOn, motion.isGyroAvailable else { return }
+            gyroOn = on
+            if on { motion.gyroUpdateInterval = 0.05; motion.startGyroUpdates() } else { motion.stopGyroUpdates() }
+        }
+    }
+
+    /// How fast the phone is turning now (rad/s), or nil with no gyro reading.
+    private var rotationRate: Double? {
+        guard let r = motion.gyroData?.rotationRate else { return nil }
+        return (r.x * r.x + r.y * r.y + r.z * r.z).squareRoot()
     }
 
     /// The outliner's time a frame in ms while it runs (for the live step down), else nil. Any thread.
@@ -198,6 +223,7 @@ final class SpotterTeam: @unchecked Sendable {
 
     func stop() {
         lock.lock(); running = false; outlinerWanted = false; outliner = nil; outlinerSeconds = nil; lock.unlock()
+        setGyro(false)
         reset()
         releaseDescriber()
     }
@@ -283,8 +309,13 @@ final class SpotterTeam: @unchecked Sendable {
         }
         // The phone turned to a new view: names that left are forgotten, names on screen are checked again, and the
         // next question may go at once, about what is in front of it now.
+        let rotation = rotationRate
+        let steady = TeamPace.steady(rotationRate: rotation)
+        applyAskPace()   // the gap follows the phone's heat
+        tracker.centreStableHits = TeamPace.centreStableHits(level: level, steady: steady)
         var moved = false
-        if let sceneLook, let last = lastSceneLook, Look.distance(sceneLook, last) > Self.sceneChange {
+        let turning = (rotation ?? 0) > TeamPace.turningRotation
+        if turning || (sceneLook != nil && lastSceneLook != nil && Look.distance(sceneLook!, lastSceneLook!) > Self.sceneChange) {
             moved = true
             tracker.sceneChanged()
             planner.sceneChanged(now: Self.now())

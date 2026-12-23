@@ -169,6 +169,8 @@ struct UnknownTracker {
         var askedRect: CGRect? = nil
         /// The phone moved to a new view: the name must be checked against the thing's look before it is kept.
         var needsRecheck = false
+        /// The check it first appeared on (bigger = newer).
+        var born = 0
     }
 
     /// What became of an answer when it came back.
@@ -184,6 +186,8 @@ struct UnknownTracker {
     var matchIoU: CGFloat = 0.3
     /// Seen on this many checks in a row before it is a real thing (not a flicker) and may be shown or asked about.
     var stableHits = 3
+    /// When set (QUALITY with the phone held steady, TeamPace), a thing near the middle needs only this many.
+    var centreStableHits: Int?
     /// Dropped after this many checks in a row without it.
     var maxMisses = 3
     var smoothing: CGFloat = 0.5
@@ -263,7 +267,7 @@ struct UnknownTracker {
                 tracks[i].hits += 1
                 tracks[i].misses = 0
                 tracks[i].lastLook = b.look
-                if tracks[i].hits >= stableHits { tracks[i].confirmed = true }
+                if tracks[i].hits >= hitsNeeded(tracks[i].rect) { tracks[i].confirmed = true }
                 if tracks[i].answered { recheck(i, box: b.rect, look: b.look) }
             } else {
                 tracks[i].misses += 1
@@ -276,8 +280,9 @@ struct UnknownTracker {
         recent.removeAll { time - $0.time > rememberSeconds }
         tracks.removeAll { $0.misses > maxMisses }
         for b in unmatched {
-            var t = Track(id: UUID(), rect: b.rect, hits: 1, misses: 0, confirmed: stableHits <= 1)
+            var t = Track(id: UUID(), rect: b.rect, hits: 1, misses: 0, confirmed: hitsNeeded(b.rect) <= 1)
             t.lastLook = b.look
+            t.born = checkCount
             let known = knownAnswer(for: b.rect, look: b.look)
             if known.found {
                 t.asked = true; t.answered = true; t.name = known.name; t.look = known.look; t.namedRect = b.rect
@@ -311,7 +316,13 @@ struct UnknownTracker {
 
     /// A real thing, not a flicker: seen on `stableHits` checks in a row at some point, and not yet gone
     /// (`maxMisses`). One missed saliency check does not make a box blink off.
-    func isStable(_ t: Track) -> Bool { t.confirmed || t.hits >= stableHits }
+    func isStable(_ t: Track) -> Bool { t.confirmed || t.hits >= hitsNeeded(t.rect) }
+
+    /// Checks in a row a thing at `rect` must be seen before it counts.
+    func hitsNeeded(_ rect: CGRect) -> Int {
+        if let quick = centreStableHits, TeamPace.nearMiddle(rect) { return min(quick, stableHits) }
+        return stableHits
+    }
 
     /// What is drawn and spoken: stable things, except ones the describer was unsure about (no "?" box that
     /// never gets a name) and names waiting to be checked after the phone moved.
@@ -355,6 +366,51 @@ struct UnknownTracker {
     func track(_ id: UUID) -> Track? { tracks.first { $0.id == id } }
 }
 
+/// How fast the team goes (Matt 12/22: "It needs to send the picture to the other model faster"). QUALITY, on a
+/// cool phone, checks up to 5 times a second, asks again 0.1 s after an answer and asks about a new thing in the
+/// middle the first check it is seen while the phone is held steady; the live heat and fps step down (PhoneLevel)
+/// stays the safety net. FAST and BASIC keep the 12/19 pace.
+enum TeamPace {
+    /// QUALITY with the outliner: the gap after an answer on a cool phone, and on a warm one.
+    static let qualityCoolGap: TimeInterval = 0.1
+    static let qualityWarmGap: TimeInterval = 0.6
+    /// Checks a second: QUALITY on a cool phone, and everywhere else.
+    static let qualityChecksPerSecond = 5.0
+    static let checksPerSecond = 3.0
+    /// The outliner runs at most once per this many of its own frame times (QUALITY cool: half the time).
+    static let qualityOutlinerDuty = 2.0
+    static let outlinerDuty = 3.0
+    /// The phone counts as held steady under this rotation (rad/s), and as turned to a new view over `turning`.
+    static let steadyRotation = 0.35
+    static let turningRotation = 1.2
+    /// A thing whose centre is within this of the frame's centre (each way) is "in the middle".
+    static let middle: CGFloat = 0.2
+
+    static func isCool(_ thermal: ProcessInfo.ThermalState) -> Bool { thermal == .nominal || thermal == .fair }
+
+    static func nearMiddle(_ r: CGRect) -> Bool { abs(r.midX - 0.5) <= middle && abs(r.midY - 0.5) <= middle }
+
+    static func steady(rotationRate: Double?) -> Bool { rotationRate.map { $0 < steadyRotation } ?? false }
+
+    /// The describer gap after an answer (the planner's minimum).
+    static func minGap(level: PhoneLevel, outlining: Bool, thermal: ProcessInfo.ThermalState) -> TimeInterval {
+        guard level == .quality, outlining else { return TeamAskPlanner().minGap }
+        return isCool(thermal) ? qualityCoolGap : qualityWarmGap
+    }
+
+    /// Checks in a row before a thing counts: QUALITY 2, or 1 in the middle with the phone steady; elsewhere 3.
+    static func stableHits(level: PhoneLevel) -> Int { level == .quality ? 2 : 3 }
+    static func centreStableHits(level: PhoneLevel, steady: Bool) -> Int? { level == .quality && steady ? 1 : nil }
+
+    /// Seconds between checks. `outlinerSeconds`: the outliner's smoothed time a frame while it runs.
+    static func checkInterval(level: PhoneLevel, outlinerSeconds: Double?, thermal: ProcessInfo.ThermalState) -> TimeInterval {
+        let quick = level == .quality && isCool(thermal)
+        let base = 1 / (quick ? qualityChecksPerSecond : checksPerSecond)
+        guard let s = outlinerSeconds else { return base }
+        return max(base, (quick ? qualityOutlinerDuty : outlinerDuty) * s)
+    }
+}
+
 /// When the describer may be asked, and about what. One question at a time; a gap after each answer as long as
 /// the answer took (at least `minGap`), so a slow phone asks less often and the describer never runs flat out.
 struct TeamAskPlanner {
@@ -380,9 +436,21 @@ struct TeamAskPlanner {
 
     /// The track to ask about now, or nil: nothing in flight, the gap has passed, and among the stable tracks
     /// never asked, the one with the highest priority (or, `centerOnly`, the one nearest the middle).
+    /// QUALITY (Matt 12/22: "It needs to send the picture to the other model faster"): the newest thing near the
+    /// middle, where the person just pointed, goes before outlines that have been waiting.
+    var newestNearMiddleFirst = false
+
     func next(now: TimeInterval, tracks: [UnknownTracker.Track], isStable: (UnknownTracker.Track) -> Bool) -> UnknownTracker.Track? {
         guard inFlight == nil, now >= nextAllowed else { return nil }
-        let open = tracks.filter { !$0.asked && $0.name == nil && isStable($0) }
+        // Only things seen on this check: one that left the frame would be asked about with a crop of what is
+        // there now.
+        let open = tracks.filter { !$0.asked && $0.name == nil && $0.misses == 0 && isStable($0) }
+        if newestNearMiddleFirst,
+           let newest = open.filter({ TeamPace.nearMiddle($0.rect) }).max(by: { a, b in
+               a.born != b.born ? a.born < b.born : TeamGeometry.priority(a.rect) < TeamGeometry.priority(b.rect)
+           }) {
+            return newest
+        }
         if centerOnly { return TeamGeometry.nearestCenter(open) }
         return open.max { TeamGeometry.priority($0.rect) < TeamGeometry.priority($1.rect) }
     }
