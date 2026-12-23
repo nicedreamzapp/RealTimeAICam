@@ -203,6 +203,8 @@ class SpotterTeam(
                 applyAskPace()
             }
             if (!keep) made?.close()
+            // A downloaded outliner that won't load is thrown away, so it is fetched clean next time (like the iPhone).
+            if (made == null && file != null) OutlinerModel.folder(appContext).deleteRecursively()
             TeamLog.log("event" to "outliner_load", "ok" to (made != null), "kept" to keep,
                 "load_s" to PhoneSelfTestResult.round(loaded - started, 2), "warm_ms" to Math.round(warmS * 1000))
         }, "outliner-load").apply { priority = Thread.MIN_PRIORITY }.start()
