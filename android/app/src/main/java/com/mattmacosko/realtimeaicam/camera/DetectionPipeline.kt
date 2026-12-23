@@ -24,6 +24,14 @@ import com.mattmacosko.realtimeaicam.detection.DetectorConfig
 import com.mattmacosko.realtimeaicam.detection.LetterboxInfo
 import com.mattmacosko.realtimeaicam.detection.ObjectTracker
 import com.mattmacosko.realtimeaicam.detection.YoloDetector
+import com.mattmacosko.realtimeaicam.detection.Detection
+import com.mattmacosko.realtimeaicam.detection.DetectionSource
+import com.mattmacosko.realtimeaicam.team.PhoneLevel
+import com.mattmacosko.realtimeaicam.team.PhoneLevels
+import com.mattmacosko.realtimeaicam.team.PhoneSelfTest
+import com.mattmacosko.realtimeaicam.team.PhoneState
+import com.mattmacosko.realtimeaicam.team.SpotterTeam
+import com.mattmacosko.realtimeaicam.team.TeamLog
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -53,7 +61,8 @@ class DetectionPipeline(
     private val _uiState = MutableStateFlow(DetectionUiState())
     val uiState: StateFlow<DetectionUiState> = _uiState.asStateFlow()
 
-    private val tracker = ObjectTracker()
+    // Never holds a 601 box past its last real hit (Matt 12/22), so the team and the voice never use a gone box.
+    private val tracker = ObjectTracker(holdAfterLoss = false)
     private var detector: YoloDetector? = null
 
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -99,6 +108,110 @@ class DetectionPipeline(
     /** 🗣️ speech announcements (iOS handleToggleSpeech). */
     val announcer = SpeechAnnouncer(appContext)
 
+    // ---- The team (Matt 12/18) ----
+    // The 601 runs exactly as before; the team (SpotterTeam) looks at a few frames a second beside it and asks the
+    // vision model to name what the 601 has no name for. Its boxes are drawn and spoken with the 601's, but never
+    // fed back into the 601's tracker.
+    private val teamLock = Any()
+    private var team: SpotterTeam? = null
+    private var teamCheckedAt = 0L
+    private var teamLevel: PhoneLevel? = null
+    @Volatile private var spotterDetections: List<Detection> = emptyList()
+    @Volatile private var teamDetections: List<Detection> = emptyList()
+    private var fpsLoggedAt = 0L
+    private var thermalReadAt = 0L
+    @Volatile private var thermalNow = com.mattmacosko.realtimeaicam.team.Thermal.NOMINAL
+
+    /** The phone's heat, read at most once a second (the system call is not free). */
+    private fun thermal(): com.mattmacosko.realtimeaicam.team.Thermal {
+        val now = SystemClock.elapsedRealtime()
+        if (now - thermalReadAt >= 1000) { thermalReadAt = now; thermalNow = PhoneState.thermal(appContext) }
+        return thermalNow
+    }
+
+    private fun currentTeam(): SpotterTeam? = synchronized(teamLock) { team }
+
+    /** Object Detection is open: a team may be made. Cleared before stopTeam(), so a frame still in flight can't
+     *  build a new team nobody stops (12/23 review). */
+    @Volatile private var teamAllowed = false
+
+    /**
+     * Whether a vision model is on the phone, looked up on a background thread and cached (12/23 review: the lookup
+     * can copy about 735 MB out of the APK the first time; on the camera thread that was an ANR). Null until known.
+     */
+    @Volatile private var modelOnPhone: Boolean? = null
+    @Volatile private var modelCheckedAt = 0L
+    private val modelChecking = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun refreshModelOnPhone(now: Long) {
+        if (modelOnPhone != null && now - modelCheckedAt < 60_000) return
+        if (!modelChecking.compareAndSet(false, true)) return
+        Thread({
+            try { modelOnPhone = SpotterTeam.modelOnPhone(appContext) } finally {
+                modelCheckedAt = SystemClock.elapsedRealtime(); modelChecking.set(false)
+            }
+        }, "team-model-check").apply { priority = Thread.MIN_PRIORITY }.start()
+    }
+
+    /**
+     * The team for this frame, made or let go as the vision model and object-name language allow (checked every
+     * few seconds, not every frame). Null = spotter only, exactly as before.
+     */
+    private fun teamIfWanted(): SpotterTeam? {
+        val now = SystemClock.elapsedRealtime()
+        synchronized(teamLock) { if (now - teamCheckedAt < 3000) return team; teamCheckedAt = now }
+        // How much the team does on this phone (PhoneLevels): the self-test's pick, stepped down live when hot or
+        // slow. The self-test itself runs the first time Object Detection could use the team, not at app launch.
+        if (!teamAllowed) return null
+        refreshModelOnPhone(now)
+        val available = modelOnPhone == true &&
+            SpotterTeam.namesInEnglish(com.mattmacosko.realtimeaicam.translation.YourLanguage.active(appContext))
+        if (available) PhoneSelfTest.startIfNeeded(appContext, config)
+        val level = PhoneLevels.level
+        val wanted = level != PhoneLevel.BASIC && available
+        var old: SpotterTeam? = null
+        val current: SpotterTeam?
+        synchronized(teamLock) {
+            if (level != teamLevel) { TeamLog.log("event" to "team_level", "level" to level.raw); teamLevel = level }
+            if (wanted && team == null && teamAllowed) {
+                team = SpotterTeam(appContext, ::thermal).also { it.onUpdate = ::teamUpdated }
+            } else if (!wanted && team != null) {
+                old = team
+                team = null
+            }
+            current = team
+        }
+        old?.let {
+            it.onUpdate = null
+            it.stop()
+            // Its boxes go now, so named things are no longer drawn or spoken.
+            teamDetections = emptyList()
+            _uiState.update { s -> s.copy(detections = spotterDetections) }
+        }
+        current?.setLevel(level)
+        return current
+    }
+
+    /** Any thread: the team's boxes changed. */
+    private fun teamUpdated(boxes: List<Detection>) {
+        teamDetections = boxes
+        _uiState.update { it.copy(detections = spotterDetections + boxes) }
+    }
+
+    private fun resetTeam() {
+        currentTeam()?.reset()
+        teamDetections = emptyList()
+        spotterDetections = emptyList()
+    }
+
+    private fun stopTeam() {
+        val old = synchronized(teamLock) { team.also { team = null; teamLevel = null } }
+        old?.onUpdate = null
+        old?.stop()
+        teamDetections = emptyList()
+        spotterDetections = emptyList()
+    }
+
     private var boundLifecycleOwner: LifecycleOwner? = null
     private var boundPreviewView: PreviewView? = null
 
@@ -110,6 +223,7 @@ class DetectionPipeline(
         _isFrontCamera.value = !_isFrontCamera.value
         _isUltraWide.value = false
         tracker.reset()
+        resetTeam()
         _uiState.update { it.copy(detections = emptyList()) }
         start(owner, view)
     }
@@ -178,6 +292,7 @@ class DetectionPipeline(
 
     /** Binds preview + analysis to [lifecycleOwner], rendering into [previewView]. */
     fun start(lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
+        teamAllowed = true
         loadModel()
         prepareNames()
         _zoomRatio.value = 1f
@@ -277,6 +392,8 @@ class DetectionPipeline(
         _isFrontCamera.value = false
         _isUltraWide.value = false
         tracker.reset()
+        teamAllowed = false
+        stopTeam()
         _uiState.update { it.copy(detections = emptyList()) }
     }
 
@@ -303,6 +420,9 @@ class DetectionPipeline(
     private fun analyze(image: ImageProxy) {
         image.use {
             val detector = detector ?: return
+            // The phone self-test is timing the 601 on its photo for a moment: skip this frame so it times the
+            // phone, not the phone shared with the camera (12/23 review).
+            if (PhoneSelfTest.timingSpotter) return
             val rotation = image.imageInfo.rotationDegrees
 
             // RGBA_8888 output format -> toBitmap() is a cheap buffer copy.
@@ -325,7 +445,16 @@ class DetectionPipeline(
             val inferenceMs = SystemClock.elapsedRealtime() - t0
 
             val smoothed = tracker.update(raw)
-            announcer.announce(smoothed)
+            spotterDetections = smoothed
+
+            // The team takes a frame only when its next check is due; it never waits on, or holds up, the 601.
+            val team = teamIfWanted()
+            detector.collectWeak = team != null
+            team?.setSpotter(smoothed)
+            team?.offer(bitmap, rotation, _isFrontCamera.value, detector.lastWeakBoxes)
+            val teamBoxes = teamDetections
+            // Named unknowns are announced like 601 objects (same per-name cooldown and order rules).
+            announcer.announce(smoothed + teamBoxes.filter { it.source == DetectionSource.DESCRIBER })
 
             val now = SystemClock.elapsedRealtime()
             frameTimestamps.addLast(now)
@@ -335,9 +464,19 @@ class DetectionPipeline(
                 if (spanSec > 0f) (frameTimestamps.size - 1) / spanSec else 0f
             } else 0f
 
+            // The phone level's live watch: the rate the 601 keeps up with, the heat, and at QUALITY the
+            // outliner's own time a frame (a phone that can't keep up with it drops to FAST).
+            val heat = thermal()
+            if (frameTimestamps.size >= 2) PhoneLevels.feed(fps.toDouble(), heat, now / 1000.0, team?.outlinerMs)
+            if (TeamLog.enabled && now - fpsLoggedAt >= 2000) {
+                fpsLoggedAt = now
+                TeamLog.log("event" to "fps", "spotter_fps" to Math.round(fps * 10) / 10.0, "team" to (team != null),
+                    "boxes" to smoothed.size, "team_boxes" to teamBoxes.size, "thermal" to heat.name)
+            }
+
             _uiState.update {
                 it.copy(
-                    detections = smoothed,
+                    detections = smoothed + teamBoxes,
                     fps = fps,
                     inferenceMs = inferenceMs,
                     frameWidth = letterbox.srcWidth,
@@ -369,25 +508,14 @@ class DetectionPipeline(
         val canvas = letterboxCanvas!!
         canvas.drawColor(Color.BLACK)
 
-        val swap = rotationDegrees == 90 || rotationDegrees == 270
-        val uprightW = if (swap) src.height else src.width
-        val uprightH = if (swap) src.width else src.height
-
-        val scale = min(dstW.toFloat() / uprightW, dstH.toFloat() / uprightH)
-        val padX = (dstW - uprightW * scale) / 2f
-        val padY = (dstH - uprightH * scale) / 2f
-
-        // Rotate around the source center, scale, then move the center to the
-        // middle of the (square) destination — padding falls out symmetric.
-        letterboxMatrix.reset()
-        letterboxMatrix.postTranslate(-src.width / 2f, -src.height / 2f)
-        letterboxMatrix.postRotate(rotationDegrees.toFloat())
-        // Mirror the upright frame horizontally so detections line up with the
-        // (mirrored) front-camera preview.
-        if (mirror) letterboxMatrix.postScale(-1f, 1f)
-        letterboxMatrix.postScale(scale, scale)
-        letterboxMatrix.postTranslate(dstW / 2f, dstH / 2f)
-        canvas.drawBitmap(src, letterboxMatrix, letterboxPaint)
+        // One shared geometry with the team (FrameGeometry): rotate around the centre, mirror the upright frame
+        // for the front camera, scale to fit, centre. Padding falls out symmetric.
+        val (matrix, scale, pad) = com.mattmacosko.realtimeaicam.team.FrameGeometry.letterbox(
+            src.width, src.height, rotationDegrees, mirror, dstW, dstH)
+        val (uprightW, uprightH) = com.mattmacosko.realtimeaicam.team.FrameGeometry.uprightSize(src.width, src.height, rotationDegrees)
+        val padX = pad.first
+        val padY = pad.second
+        canvas.drawBitmap(src, matrix, letterboxPaint)
 
         return LetterboxInfo(
             scale = scale,

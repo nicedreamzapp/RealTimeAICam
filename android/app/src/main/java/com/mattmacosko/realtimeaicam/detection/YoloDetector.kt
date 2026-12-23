@@ -85,6 +85,15 @@ class YoloDetector private constructor(
         private const val FOCUS_THRESHOLD = 0.10f
 
         /**
+         * The team's FAST stand-in for the iPhone's built-in saliency (Android has none): boxes where the 601 sees
+         * *something* but no name it trusts. An anchor whose best of the 601 names scores from this up to the
+         * shown threshold is a thing without a name; class-agnostic overlap 0.45, at most [WEAK_MAX] a frame.
+         * Read from the same pass the 601 already ran, so it costs no extra model and nothing downloads.
+         */
+        private const val WEAK_MIN = 0.05f
+        private const val WEAK_MAX = 12
+
+        /**
          * Creates the detector, or throws with a human-readable message when the
          * model asset is missing (the app shows the message instead of crashing).
          */
@@ -244,6 +253,12 @@ class YoloDetector private constructor(
     private var coordsArePixels: Boolean? = null
 
     private var frameIndex = 0
+
+    /** Turn on while the team runs: [lastWeakBoxes] is filled on every frame (see WEAK_MIN). */
+    @Volatile var collectWeak = false
+    /** The last frame's "something, no name" boxes, normalised like Detection.rect. Empty when [collectWeak] is off. */
+    @Volatile var lastWeakBoxes: List<RectF> = emptyList()
+        private set
 
     private fun coord(channel: Int, anchor: Int): Float =
         if (channelsFirst) outputArray[channel * numAnchors + anchor]
@@ -454,11 +469,42 @@ class YoloDetector private constructor(
             )
         }
 
+        lastWeakBoxes = if (collectWeak) weakBoxes(threshold, coordScale, letterbox) else emptyList()
+
         val deduplicated = removeDuplicates(candidates, focus)
         val nmsFiltered = applyNms(deduplicated)
         return nmsFiltered
             .sortedByDescending { it.score }
             .take(MAX_DETECTIONS_PER_FRAME)
+    }
+
+    /** See WEAK_MIN: the strongest unnamed things in the frame, class ignored. */
+    private fun weakBoxes(threshold: Float, coordScale: Float, letterbox: LetterboxInfo): List<RectF> {
+        val side = inputWidth.toFloat()
+        val found = ArrayList<Pair<Float, RectF>>()
+        for (a in 0 until numAnchors) {
+            val score = bestScores[a]
+            if (score < WEAK_MIN || score > threshold) continue
+            val xc = coord(0, a) * coordScale
+            val yc = coord(1, a) * coordScale
+            if (xc < letterbox.padX || xc > side - letterbox.padX || yc < letterbox.padY || yc > side - letterbox.padY) continue
+            val w = coord(2, a) * coordScale / letterbox.scale / letterbox.srcWidth
+            val h = coord(3, a) * coordScale / letterbox.scale / letterbox.srcHeight
+            val cx = (xc - letterbox.padX) / letterbox.scale / letterbox.srcWidth
+            val cy = (yc - letterbox.padY) / letterbox.scale / letterbox.srcHeight
+            val l = (cx - w / 2).coerceIn(0f, 1f); val t = (cy - h / 2).coerceIn(0f, 1f)
+            val r = (cx + w / 2).coerceIn(0f, 1f); val b = (cy + h / 2).coerceIn(0f, 1f)
+            if (r - l <= 0.01f || b - t <= 0.01f) continue
+            found.add(score to RectF(l, t, r, b))
+        }
+        found.sortByDescending { it.first }
+        val keep = ArrayList<RectF>(WEAK_MAX)
+        outer@ for ((_, r) in found) {
+            for (k in keep) if (iou(k, r) > IOU_THRESHOLD) continue@outer
+            keep.add(r)
+            if (keep.size >= WEAK_MAX) break
+        }
+        return keep
     }
 
     /** Class-agnostic suppression of near-identical boxes (IoU > 0.90). */

@@ -99,7 +99,7 @@
     <string name="e_guide_flashlight">Flashlight, one tap on, one tap off</string>
     <string name="e_guide_pinch">Pinch to zoom</string>
     <string name="e_guide_private_title">Private by design</string>
-    <string name="e_guide_private_offline">Everything runs on your phone and works offline, even in Airplane Mode. The bigger AI models and translation languages download once, then stay on your phone.</string>
+    <string name="e_guide_private_offline">Everything runs on your phone and works offline, even in Airplane Mode. The bigger AI models and translation languages download once, then stay on your phone. On phones fast enough, Object Detection\'s outliner (about 49 MB) downloads by itself once, only on Wi-Fi, from our own server; the request carries nothing but the file name.</string>
     <string name="e_guide_private_no_accounts">No accounts, no tracking, no location access. Nothing you point the camera at is uploaded.</string>
     <string name="e_guide_credits">Credits</string>
     <string name="e_guide_credit_lfm">What\'s this? runs LFM3-Omni-2B by Liquid AI, on this phone, under the LFM Open License v1.0. Nice Dreamz converted it to GGUF in three sizes (Sharp Q8_0, Clear Q3_K_M, Balanced IQ2_XS); the weights are otherwise unchanged.</string>
@@ -109,6 +109,7 @@
     <string name="e_guide_show_license">Show the license</string>
     <string name="e_guide_credit_llama">On-device engine: llama.cpp by ggml-org (MIT)</string>
     <string name="e_guide_credit_yolo">Object Detection: YOLOv8 by Ultralytics (AGPL-3.0), trained on Open Images V7 by Google (CC BY 4.0)</string>
+    <string name="e_guide_credit_yoloe">On phones fast enough, Object Detection also uses YOLOE-26s prompt-free by Ultralytics (AGPL-3.0) to outline things, downloaded once on Wi-Fi from our own server; Nice Dreamz converted it to TFLite, the weights are otherwise unchanged. To tell whether a named thing is still the same thing, it uses MobileNetV3-Small (torchvision, BSD-3-Clause) on the phone.</string>
     <string name="e_level_sharp">Sharp</string>
     <string name="e_level_clear">Clear</string>
     <string name="e_level_balanced">Balanced</string>

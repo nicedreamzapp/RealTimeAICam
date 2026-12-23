@@ -99,7 +99,7 @@
     <string name="e_guide_flashlight">Linterna, un toque la enciende y otro la apaga</string>
     <string name="e_guide_pinch">Pellizca para hacer zoom</string>
     <string name="e_guide_private_title">Privada por diseño</string>
-    <string name="e_guide_private_offline">Todo funciona en tu teléfono y sin internet, incluso en modo avión. Los modelos de IA más grandes y los idiomas de traducción se descargan una vez y se quedan en tu teléfono.</string>
+    <string name="e_guide_private_offline">Todo funciona en tu teléfono y sin internet, incluso en modo avión. Los modelos de IA más grandes y los idiomas de traducción se descargan una vez y se quedan en tu teléfono. En los teléfonos lo bastante rápidos, el delineador de Detección de objetos (unos 49 MB) se descarga solo una vez, solo por wifi, de nuestro propio servidor; la petición no lleva nada más que el nombre del archivo.</string>
     <string name="e_guide_private_no_accounts">Sin cuentas, sin rastreo y sin acceso a tu ubicación. Nada de lo que apuntas con la cámara se sube a internet.</string>
     <string name="e_guide_credits">Créditos</string>
     <string name="e_guide_credit_lfm">¿Qué es esto? usa LFM3-Omni-2B de Liquid AI, en este teléfono, bajo la LFM Open License v1.0. Nice Dreamz lo convirtió a GGUF en tres tamaños (Nítido Q8_0, Claro Q3_K_M, Equilibrado IQ2_XS); por lo demás, los pesos no cambiaron.</string>
@@ -109,6 +109,7 @@
     <string name="e_guide_show_license">mostrar la licencia</string>
     <string name="e_guide_credit_llama">Motor en el teléfono: llama.cpp de ggml-org (MIT)</string>
     <string name="e_guide_credit_yolo">Detección de objetos: YOLOv8 de Ultralytics (AGPL-3.0), entrenado con Open Images V7 de Google (CC BY 4.0)</string>
+    <string name="e_guide_credit_yoloe">En los teléfonos lo bastante rápidos, Detección de objetos también usa YOLOE-26s sin indicaciones de Ultralytics (AGPL-3.0) para delinear las cosas, descargado una vez por wifi de nuestro propio servidor; Nice Dreamz lo convirtió a TFLite, los pesos no cambian. Para saber si una cosa ya nombrada sigue siendo la misma, usa MobileNetV3-Small (torchvision, BSD-3-Clause) en el teléfono.</string>
     <string name="e_level_sharp">Nítido</string>
     <string name="e_level_clear">Claro</string>
     <string name="e_level_balanced">Equilibrado</string>

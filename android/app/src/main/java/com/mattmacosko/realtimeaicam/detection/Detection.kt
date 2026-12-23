@@ -13,7 +13,12 @@ data class Detection(
     val className: String,
     val score: Float,
     val rect: RectF,
+    /** Who found the box (the team, Matt 12/18): the 601, a thing it has no name for yet, or the describer's name. */
+    val source: DetectionSource = DetectionSource.SPOTTER,
 )
+
+/** Same three as the iPhone's YOLODetection.Source. */
+enum class DetectionSource { SPOTTER, UNKNOWN, DESCRIBER }
 
 /** Letterbox transform used when scaling a frame into the model's square input. */
 data class LetterboxInfo(
