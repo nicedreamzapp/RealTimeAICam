@@ -43,21 +43,10 @@ class SpotterTeam(
         private const val TAG = "SpotterTeam"
         /** Outliner frames in a row that gave nothing; at this many it is let go for the session. */
         const val MAX_OUTLINE_FAILURES = 3
-        /** Describer gap at QUALITY with the outliner (1.5 s elsewhere): a room has about 5 things to name. */
-        const val OUTLINER_MIN_GAP = 0.6
-        /**
-         * QUALITY pacing (Matt 12/22: "It needs to send the picture to the other model faster"): the gap while the
-         * phone is cool (thermal none or light); the heat and fps step-down stay the safety net.
-         */
-        const val OUTLINER_COOL_GAP = 0.1
-        /** The outliner runs at most once per this many of its own frame times (about half the time at QUALITY). */
-        const val OUTLINER_DUTY = 2.0
-        /** Checks a second at QUALITY (3 at FAST, the iPhone's default). */
-        const val QUALITY_CHECKS_PER_SECOND = 5.0
-        /** Checks a thing must be seen at QUALITY before it is asked (3 elsewhere) ... */
-        const val QUALITY_STABLE_HITS = 2
-        /** ... and for a thing in the middle while the phone is steady. */
-        const val QUALITY_CENTER_STABLE_HITS = 1
+        /** Whole-frame look difference over which the view counts as new (a pan or turn, not a hand in front). */
+        const val SCENE_CHANGE = 0.18f
+        /** The frame picture the looks are read from is this wide (Thumb). */
+        const val THUMB_WIDTH = 96
         /** The describer sees the crop at this long side, like the iPhone. */
         const val CROP_LONG_SIDE = 384
 
@@ -96,7 +85,8 @@ class SpotterTeam(
     private var generation = 0
     private val cropFile = File(appContext.cacheDir, "team-crop.jpg")
     /** The whole frame's look at the last check (team thread only), to notice the phone moving. */
-    private var lastFrameLook: Fingerprint? = null
+    private var lastSceneLook: Look? = null
+    private val gyro = GyroWatch(appContext)
 
     // ---- Inputs ----
 
@@ -116,8 +106,8 @@ class SpotterTeam(
         val gen: Int
         val outliner: Outliner?
         synchronized(lock) {
-            val base = 1 / if (level == PhoneLevel.QUALITY) QUALITY_CHECKS_PER_SECOND else checksPerSecond
-            val interval = if (this.outliner != null) max(base, OUTLINER_DUTY * (outlinerSeconds ?: 0.0)) else base
+            // QUALITY on a cool phone: up to 5 checks a second, the outliner at most half the time (TeamPace).
+            val interval = TeamPace.checkInterval(level, if (this.outliner != null) outlinerSeconds ?: 0.0 else null, thermal())
             if (!running || busy || t - lastCheck < interval) return
             if (thermal() == Thermal.CRITICAL) return   // rest when very hot
             busy = true
@@ -173,18 +163,13 @@ class SpotterTeam(
     }
 
     /** Center first and the short describer gap only once the outliner is really running. Call under the lock. */
-    private fun applyAskPace(steady: Boolean = true) {
+    private fun applyAskPace() {
         val outlining = outliner != null
-        val quality = level == PhoneLevel.QUALITY
         planner.centerOnly = level == PhoneLevel.FAST || outlining
-        planner.qualityPacing = quality
-        planner.minGap = when {
-            outlining && thermal() == Thermal.NOMINAL -> OUTLINER_COOL_GAP
-            outlining -> OUTLINER_MIN_GAP
-            else -> TeamAskPlanner().minGap
-        }
-        tracker.stableHits = if (quality) QUALITY_STABLE_HITS else UnknownTracker().stableHits
-        tracker.centerStableHits = if (outlining && steady) QUALITY_CENTER_STABLE_HITS else null
+        planner.newestNearMiddleFirst = level == PhoneLevel.QUALITY
+        planner.minGap = TeamPace.minGap(level, outlining, thermal())
+        tracker.stableHits = TeamPace.stableHits(level)
+        gyro.setOn(level == PhoneLevel.QUALITY && running)
     }
 
     /** The outliner's time a frame in ms while it runs (for the live step down), else null. Any thread. */
@@ -229,6 +214,7 @@ class SpotterTeam(
     }
 
     fun stop() {
+        gyro.setOn(false)
         val old: Outliner?
         synchronized(lock) {
             running = false; outlinerWanted = false
@@ -279,14 +265,11 @@ class SpotterTeam(
         }
         val elapsed = now() - started
 
-        // How things look in this frame (names are only reused or kept while the thing still looks the same), and
-        // whether the whole picture changed since the last check (the phone moved: forget what just left, check
-        // live names again). Computed outside the lock; a few 8 x 8 thumbnails.
-        val frameLook = look(upright, Box.UNIT)
-        val moved = lastFrameLook?.let { frameLook != null && !it.matches(frameLook, Fingerprint.FRAME_MIN_CORRELATION, Fingerprint.FRAME_MAX_COLOR) } ?: false
-        lastFrameLook = frameLook
-        val looks = HashMap<Box, Fingerprint?>()
-        val lookOf: (Box) -> Fingerprint? = { b -> looks.getOrPut(b) { look(upright, b) } }
+        // One small picture of the frame: how each box looks, so a name stays only with the thing it was given to
+        // (Matt 12/22: "it's still saying it's a toilet" while pointed at a hairbrush).
+        val thumb = thumbnail(upright)
+        val sceneLook = thumb?.sceneLook
+        val rotation = gyro.rotationRate
 
         val spotter: List<Box>
         val candidates: List<Box>
@@ -294,6 +277,8 @@ class SpotterTeam(
         val tracks: List<UnknownTracker.Track>
         val stable: List<UnknownTracker.Track>
         val ask: UnknownTracker.Track?
+        var moved = false
+        var forgotten = 0
         synchronized(lock) {
             if (gen != generation) return
             spotter = spotterBoxes
@@ -310,11 +295,19 @@ class SpotterTeam(
             } else {
                 candidates = TeamGeometry.unknownCandidates(weak, spotter)
             }
-            applyAskPace(steady = !moved)   // heat and steadiness change from check to check
-            if (moved) tracker.phoneMoved()
+            applyAskPace()   // the gap follows the phone's heat
+            tracker.centreStableHits = TeamPace.centreStableHits(level, TeamPace.steady(rotation))
+            // The phone turned to a new view: names that left are forgotten, names on screen are checked again, and
+            // the next question may go at once, about what is in front of it now.
+            val last = lastSceneLook
+            moved = (rotation ?: 0.0) > TeamPace.TURNING_ROTATION ||
+                (sceneLook != null && last != null && Look.distance(sceneLook, last) > SCENE_CHANGE)
+            if (moved) { tracker.sceneChanged(); planner.sceneChanged(now()) }
+            lastSceneLook = sceneLook
             // An unknown the 601 now sits on is the 601's: forget it.
             tracker.drop { TeamGeometry.isKnown(it, spotter) }
-            tracker.update(candidates, now(), lookOf)
+            tracker.update(candidates, candidates.map { thumb?.look(it) }, now())
+            forgotten = tracker.lastForgotten
             tracks = tracker.tracks
             stable = tracker.visible()
             ask = planner.next(now(), tracks) { tracker.isStable(it) }
@@ -327,27 +320,25 @@ class SpotterTeam(
                 "merged" to r.merged, "by_601" to r.by601, "too_small" to r.tooSmall, "known_to_601" to r.knownTo601,
                 "too_big" to r.tooBig, "for_describer" to r.forDescriber.size,
                 "boxes" to r.forDescriber.take(12).map { TeamLog.box(it) }, "tracks" to tracks.size,
-                "stable" to stable.size, "spotter" to spotter.size)
-        } ?: TeamLog.log("event" to "check", "moved" to moved, "weak" to weak.size, "unknown" to candidates.size, "tracks" to tracks.size,
+                "stable" to stable.size, "spotter" to spotter.size, "moved" to moved, "forgotten" to forgotten)
+        } ?: TeamLog.log("event" to "check", "moved" to moved, "forgotten" to forgotten, "weak" to weak.size, "unknown" to candidates.size, "tracks" to tracks.size,
             "stable" to stable.size, "spotter" to spotter.size, "ms" to ms)
         publish(stable, gen)
 
-        if (moved) TeamLog.log("event" to "phone_moved")
         if (ask != null) {
-            val askedLook = lookOf(ask.rect)
             val wrote = writeCrop(upright, TeamGeometry.cropRect(ask.rect))
             if (upright !== frame) upright.recycle()
             if (!wrote) {
                 synchronized(lock) { planner.finished(now(), 0.0, false) }
                 return
             }
-            askDescriber(ask, gen, if (trimmed != null) "outline" else "weak601", askedLook)
+            askDescriber(ask, gen, if (trimmed != null) "outline" else "weak601")
         } else if (upright !== frame) {
             upright.recycle()
         }
     }
 
-    private fun askDescriber(track: UnknownTracker.Track, gen: Int, via: String, look: Fingerprint?) {
+    private fun askDescriber(track: UnknownTracker.Track, gen: Int, via: String) {
         TeamLog.log("event" to "ask", "via" to via, "track" to track.id, "box" to TeamLog.box(track.rect))
         try {
             describerExecutor.execute {
@@ -362,7 +353,7 @@ class SpotterTeam(
                     null
                 }
                 try {
-                    executor.execute { answered(track, gen, via, reply, look) }
+                    executor.execute { answered(track, gen, via, reply) }
                 } catch (e: java.util.concurrent.RejectedExecutionException) {
                     // The team was stopped while the describer ran: nothing to land.
                 }
@@ -372,10 +363,10 @@ class SpotterTeam(
         }
     }
 
-    private fun answered(track: UnknownTracker.Track, gen: Int, via: String, reply: NarratorEngine.Named?, look: Fingerprint?) {
+    private fun answered(track: UnknownTracker.Track, gen: Int, via: String, reply: NarratorEngine.Named?) {
         val hot = PhoneLevelGovernor.isHot(thermal())
         val name: String?
-        val stillThere: Boolean
+        val landing: UnknownTracker.Landing
         val stable: List<UnknownTracker.Track>
         synchronized(lock) {
             // Asked before a reset: the question is over, but its answer belongs to things that are gone.
@@ -389,11 +380,12 @@ class SpotterTeam(
             }
             planner.finished(now(), reply.seconds, hot)
             name = DescriberAnswer.name(reply.answer)
-            stillThere = tracker.setName(name, track.id, look)
+            landing = tracker.land(name, track.id)
             stable = tracker.visible()
         }
         TeamLog.log("event" to "answer", "via" to via, "track" to track.id, "raw" to reply!!.answer, "name" to name,
-            "seconds" to PhoneSelfTestResult.round(reply.seconds, 2), "level" to reply.level, "still_there" to stillThere)
+            "seconds" to PhoneSelfTestResult.round(reply.seconds, 2), "level" to reply.level, "still_there" to (landing == UnknownTracker.Landing.LANDED),
+            "thing_changed" to (landing == UnknownTracker.Landing.THING_CHANGED))
         publish(stable, gen)
     }
 
@@ -420,27 +412,16 @@ class SpotterTeam(
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
     }
 
-    /** How what is inside [rect] looks: its pixels scaled to 8 x 8 (Fingerprint). Null for a box too small to see. */
-    private fun look(img: Bitmap, rect: Box): Fingerprint? {
-        val x0 = floor(rect.x * img.width).toInt().coerceIn(0, img.width)
-        val y0 = floor(rect.y * img.height).toInt().coerceIn(0, img.height)
-        val x1 = ceil(rect.maxX * img.width).toInt().coerceIn(0, img.width)
-        val y1 = ceil(rect.maxY * img.height).toInt().coerceIn(0, img.height)
-        if (x1 - x0 < 4 || y1 - y0 < 4) return null
-        val m = Matrix().apply { postScale(Fingerprint.SIDE.toFloat() / (x1 - x0), Fingerprint.SIDE.toFloat() / (y1 - y0)) }
-        val small = try { Bitmap.createBitmap(img, x0, y0, x1 - x0, y1 - y0, m, true) } catch (t: Throwable) { return null }
-        if (small.width != Fingerprint.SIDE || small.height != Fingerprint.SIDE) {
-            val fixed = Bitmap.createScaledBitmap(small, Fingerprint.SIDE, Fingerprint.SIDE, true)
-            if (small !== img) small.recycle()
-            return pixelsOf(fixed).also { if (fixed !== img) fixed.recycle() }
-        }
-        return pixelsOf(small).also { if (small !== img) small.recycle() }
-    }
-
-    private fun pixelsOf(b: Bitmap): Fingerprint {
-        val px = IntArray(Fingerprint.SIDE * Fingerprint.SIDE)
-        b.getPixels(px, 0, Fingerprint.SIDE, 0, 0, Fingerprint.SIDE, Fingerprint.SIDE)
-        return Fingerprint.of(px)
+    /** The frame, upright the way the 601 sees it, as a small picture about 96 px wide (Thumb). */
+    private fun thumbnail(img: Bitmap): Thumb? {
+        if (img.width <= 0 || img.height <= 0) return null
+        val w = THUMB_WIDTH
+        val h = max(8, Math.round(w.toDouble() * img.height / img.width).toInt())
+        val small = try { Bitmap.createScaledBitmap(img, w, h, true) } catch (t: Throwable) { return null }
+        val px = IntArray(w * h)
+        small.getPixels(px, 0, w, 0, 0, w, h)
+        if (small !== img) small.recycle()
+        return Thumb(w, h, px)
     }
 
     /** The describer's crop (top-left normalised), at most 384 px on its long side, as a JPEG file. */

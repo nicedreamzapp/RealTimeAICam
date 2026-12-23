@@ -56,7 +56,7 @@ object PhoneState {
  * 2. The describer: "what's this?" on a crop of the same photo (the display case), only when a vision model is
  *    already on the phone; the first answer warms it up, the second is timed by the engine's own clock.
  * 3. The outliner (YOLOE): only when 1 and 2 say QUALITY. It is not in the app; this is its first QUALITY need, so
- *    it is asked for here (OutlinerModel, Wi-Fi only) and timed the moment it arrives (checkOutliner): one warm frame
+ *    it is asked for here (OutlinerModel; not under Data Saver) and timed the moment it arrives (checkOutliner): one warm frame
  *    over 250 ms caps the phone at FAST.
  * The result is stored and written to the team log.
  */
@@ -120,7 +120,7 @@ object PhoneSelfTest {
             if (result != null) PhoneLevels.adopt(result) else if (saved != null) PhoneLevels.adopt(saved)
             PhoneLevels.setTesting(false)
             if (result?.level == PhoneLevel.QUALITY && result.outlinerMs == null) {
-                // The outliner's first QUALITY need: fetch it (Wi-Fi only), time it when it lands.
+                // The outliner's first QUALITY need: fetch it, time it when it lands.
                 OutlinerModel.requestForQuality(app) { checkOutliner(app) }
                 checkOutliner(app)   // already downloaded before (a re-test after an update)
             }

@@ -18,21 +18,24 @@ import java.security.MessageDigest
  * "Download on fast phones only". It is never in the app: the first time a phone is at QUALITY and needs it, it
  * comes down once from our own server (the same place and the same manifest pattern as the What's this? levels:
  * ineedhemp.com/models/rtcam/outliner/), each file checked against the manifest's size and SHA-256, a cut-off file
- * resumed from its last byte. Only on Wi-Fi or another unmetered network (about 49 MB), never on cellular data.
- * Until it is here the FAST stand-in finds the unknowns. The request carries nothing but the file name.
+ * resumed from its last byte (about 49 MB). Cellular is allowed like the What's this? levels, but not while Data
+ * Saver is on (the iPhone respects Low Data Mode the same way). A failed try waits 30 s, doubling to 30 min, like
+ * the iPhone. Until it is here the FAST stand-in finds the unknowns. The request carries nothing but the file name.
  */
 object OutlinerModel {
     private const val TAG = "OutlinerModel"
     const val REMOTE_BASE = "https://ineedhemp.com/models/rtcam/outliner/"
     const val MODEL_FILE = "yoloe26s_pf.tflite"
-    /** After a failed or not-allowed try, wait this long before the next one. */
-    private const val RETRY_MS = 5 * 60_000L
+    /** After a failed or not-allowed try, wait this long before the next one, doubling to [MAX_RETRY_MS]. */
+    private const val FIRST_RETRY_MS = 30_000L
+    private const val MAX_RETRY_MS = 30 * 60_000L
 
     fun folder(context: Context) = File(context.filesDir, "models/outliner")
     private fun staging(context: Context) = File(context.filesDir, "models/outliner.partial")
 
     @Volatile private var downloading = false
     @Volatile private var lastTry = 0L
+    @Volatile private var failuresInARow = 0
     private val listeners = ArrayList<() -> Unit>()
 
     /** The model file, when every file in the manifest is here at its size. */
@@ -45,11 +48,13 @@ object OutlinerModel {
         return File(dir, MODEL_FILE).takeIf { it.isFile }
     }
 
-    private fun unmetered(context: Context): Boolean {
+    /** Online, and not on a metered network with Data Saver on. */
+    private fun allowed(context: Context): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
         val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        val metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        return !(metered && cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED)
     }
 
     /**
@@ -63,10 +68,12 @@ object OutlinerModel {
             if (whenReady != null) listeners.add(whenReady)
             if (downloading) return
             val now = SystemClock.elapsedRealtime()
-            if (lastTry != 0L && now - lastTry < RETRY_MS) return
+            val wait = if (failuresInARow == 0) 0L else minOf(MAX_RETRY_MS, FIRST_RETRY_MS shl minOf(16, failuresInARow - 1))
+            if (lastTry != 0L && now - lastTry < wait) return
             lastTry = now
-            if (!unmetered(app)) {
-                TeamLog.log("event" to "outliner_download", "state" to "waiting for wifi")
+            if (!allowed(app)) {
+                failuresInARow++
+                TeamLog.log("event" to "outliner_download", "state" to "offline or data saver")
                 return
             }
             downloading = true
@@ -77,6 +84,7 @@ object OutlinerModel {
             val done: List<() -> Unit>
             synchronized(this) {
                 downloading = false
+                failuresInARow = if (ok) 0 else failuresInARow + 1
                 done = if (ok) listeners.toList().also { listeners.clear() } else emptyList()
             }
             TeamLog.log("event" to "outliner_download", "state" to if (ok) "ready" else "failed",

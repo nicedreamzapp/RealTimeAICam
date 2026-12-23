@@ -87,11 +87,6 @@ object TeamGeometry {
         return area(r) * (1 - 0.7 * min(1.0, d))
     }
 
-    /** A box whose centre lies within this distance of the middle of the frame counts as "in the middle". */
-    const val CENTER_RADIUS = 0.2
-
-    fun isCentered(r: Box): Boolean = hypot(r.midX - 0.5, r.midY - 0.5) <= CENTER_RADIUS
-
     /** The track whose box centre is nearest the middle of the frame. */
     fun nearestCenter(tracks: List<UnknownTracker.Track>): UnknownTracker.Track? =
         tracks.minByOrNull { hypot(it.rect.midX - 0.5, it.rect.midY - 0.5) }
@@ -104,226 +99,308 @@ object TeamGeometry {
 }
 
 /**
- * A cheap look at a thing (Matt 12/22, after names stuck to the wrong things on the iPhone: "pointing it toward a
- * hairbrush... still saying it's a toilet"): an 8 x 8 grey thumbnail of its crop, mean taken out and scaled to one,
- * plus its average color. A name is only reused, or kept, while the thing still looks the same.
+ * How a thing looks, coarsely: the average colour of each cell of a small grid over its box (Matt 12/22: names
+ * stuck to the wrong things as the camera moved, "it's still saying it's a toilet" while pointed at a hairbrush).
+ * A name is kept or reused only while the thing under the box still looks like the thing that was named.
+ * Same as the iPhone's Look (231f908), same numbers.
  */
-class Fingerprint(val grey: DoubleArray, val rgb: DoubleArray) {
-    init { require(grey.size == SIDE * SIDE && rgb.size == 3) }
+class Look(val values: FloatArray) {
+    fun matches(other: Look): Boolean = distance(this, other) <= SAME_THING
 
-    /** Pattern likeness, -1..1 (two flat patches count as alike). */
-    fun correlation(o: Fingerprint): Double {
-        val a = grey.sumOf { it * it }; val b = o.grey.sumOf { it * it }
-        if (a < 1e-12 && b < 1e-12) return 1.0
-        if (a < 1e-12 || b < 1e-12) return 0.0
-        var dot = 0.0
-        for (i in grey.indices) dot += grey[i] * o.grey[i]
-        return dot / kotlin.math.sqrt(a * b)
-    }
-
-    /** Average-color difference, 0..1 (the largest of the three channel gaps). */
-    fun colorDistance(o: Fingerprint): Double = (0 until 3).maxOf { kotlin.math.abs(rgb[it] - o.rgb[it]) }
-
-    fun matches(o: Fingerprint, minCorrelation: Double = MIN_CORRELATION, maxColor: Double = MAX_COLOR): Boolean =
-        correlation(o) >= minCorrelation && colorDistance(o) <= maxColor
+    override fun equals(other: Any?) = other is Look && other.values.contentEquals(values)
+    override fun hashCode() = values.contentHashCode()
 
     companion object {
-        const val SIDE = 8
-        /** The same thing: its pattern at least this alike ... */
-        const val MIN_CORRELATION = 0.6
-        /** ... and its average color within this much on every channel. */
-        const val MAX_COLOR = 0.12
-        /** The whole frame changed this much between two checks: the phone moved (a pan or a turn). */
-        const val FRAME_MIN_CORRELATION = 0.5
-        const val FRAME_MAX_COLOR = 0.15
+        /** Cells across and down. */
+        const val GRID = 4
+        /** Mean difference (0..1 per colour channel) at or under which two looks are the same thing. */
+        const val SAME_THING = 0.12f
 
-        /** From SIDE x SIDE ARGB pixels (a crop scaled down to 8 x 8). */
-        fun of(pixels: IntArray): Fingerprint {
-            require(pixels.size == SIDE * SIDE)
-            val g = DoubleArray(pixels.size)
-            val rgb = DoubleArray(3)
-            for ((i, p) in pixels.withIndex()) {
-                val r = ((p shr 16) and 0xFF) / 255.0; val gr = ((p shr 8) and 0xFF) / 255.0; val b = (p and 0xFF) / 255.0
-                g[i] = 0.299 * r + 0.587 * gr + 0.114 * b
-                rgb[0] += r; rgb[1] += gr; rgb[2] += b
-            }
-            for (c in 0 until 3) rgb[c] = rgb[c] / pixels.size.toDouble()
-            val mean = g.average()
-            for (i in g.indices) g[i] -= mean
-            val norm = kotlin.math.sqrt(g.sumOf { it * it })
-            if (norm > 1e-6) for (i in g.indices) g[i] /= norm else java.util.Arrays.fill(g, 0.0)
-            return Fingerprint(g, rgb)
+        fun distance(a: Look, b: Look): Float {
+            if (a.values.size != b.values.size || a.values.isEmpty()) return 1f
+            var sum = 0f
+            for (i in a.values.indices) sum += kotlin.math.abs(a.values[i] - b.values[i])
+            return sum / a.values.size
         }
     }
 }
 
+/** A small picture of the whole frame (about 96 px wide), made once per check; looks are read from it on the CPU. */
+class Thumb(val width: Int, val height: Int, /** ARGB ints, row by row from the top. */ val argb: IntArray) {
+    /** The look of [rect] (top-left normalised), or null when it covers less than one pixel a cell. */
+    fun look(rect: Box, grid: Int = Look.GRID): Look? {
+        val r = rect.intersection(Box.UNIT) ?: return null
+        if (width <= 0 || height <= 0 || argb.size < width * height) return null
+        val x0 = kotlin.math.floor(r.x * width).toInt(); val x1 = kotlin.math.ceil(r.maxX * width).toInt()
+        val y0 = kotlin.math.floor(r.y * height).toInt(); val y1 = kotlin.math.ceil(r.maxY * height).toInt()
+        val w = min(width, x1) - x0; val h = min(height, y1) - y0
+        if (w < grid || h < grid) return null
+        val values = FloatArray(grid * grid * 3)
+        for (gy in 0 until grid) {
+            val ya = y0 + gy * h / grid; val yb = y0 + (gy + 1) * h / grid
+            for (gx in 0 until grid) {
+                val xa = x0 + gx * w / grid; val xb = x0 + (gx + 1) * w / grid
+                var sr = 0; var sg = 0; var sb = 0
+                for (y in ya until yb) for (x in xa until xb) {
+                    val p = argb[y * width + x]
+                    sr += (p shr 16) and 0xFF; sg += (p shr 8) and 0xFF; sb += p and 0xFF
+                }
+                val n = max(1, (yb - ya) * (xb - xa)) * 255f
+                val c = (gy * grid + gx) * 3
+                values[c] = sr / n; values[c + 1] = sg / n; values[c + 2] = sb / n
+            }
+        }
+        return Look(values)
+    }
+
+    /** The whole frame's look (a finer grid), to notice the phone being turned to a new view. */
+    val sceneLook: Look? get() = look(Box.UNIT, 8)
+}
+
 /**
  * Keeps an ID on each unknown thing across the low-rate checks, so a thing is asked about once and its answer
- * stays on it while it is still the same thing. Track IDs are negative so they never meet the spotter tracker's.
- *
- * Fixed the way Matt asked on 12/22 (the iPhone's 37dec37 "remember answers by place" put names on the wrong
- * things when the camera moved): an answer is reused for a new box only when the new crop LOOKS like the named one
- * (Fingerprint), never by place alone; recently-left answers are kept about 5 s, not a minute; the phone moving
- * clears them and sends live names to be checked again; and a live name is dropped and asked again when its box
- * moved or changed size a lot since it was named, or the thing under it no longer looks the same.
+ * stays on it, but only while it is the same thing: each answer keeps the look of what was named (Look), and a box
+ * that now shows something else loses the name and is asked about fresh. Port of the iPhone's UnknownTracker at
+ * d5e14f9 (12/22 fixes: look-checked names, 5 s memory, new-view recheck, QUALITY's quicker first check).
+ * Track IDs are negative so they never meet the spotter tracker's (positive) IDs.
  */
 class UnknownTracker {
     data class Track(
         val id: Long,
         var rect: Box,
-        var hits: Int,           // checks in a row it was seen
-        var misses: Int,         // checks in a row it was not
-        var asked: Boolean = false,      // the describer was asked about what is in this box now
-        var answered: Boolean = false,   // the describer's answer came back
-        var name: String? = null,        // the answer; null while unknown or when it was unsure
-        var confirmed: Boolean = false,  // reached stableHits once; a missed check or two no longer hides it
-        var fingerprint: Fingerprint? = null,  // how the thing looked when it was answered
-        var answeredRect: Box? = null,         // where its box was when it was answered
+        var hits: Int,                 // checks in a row it was seen
+        var misses: Int,               // checks in a row it was not
+        var asked: Boolean = false,    // the describer was asked about what is in this box now
+        var answered: Boolean = false, // the describer's answer came back
+        var name: String? = null,      // the answer; null while unknown or when it was unsure
+        var confirmed: Boolean = false, // reached stableHits once; a missed check or two no longer hides it
+        /** How the thing looked when it was named (or when the answer was last checked against it). */
+        var look: Look? = null,
+        /** Where it was when named; a big move or size change with no look to check against loses the name. */
+        var namedRect: Box? = null,
+        /** How the box looked on the last check it was seen. */
+        var lastLook: Look? = null,
+        /** What was in the box when the describer was asked (its answer is only for that). */
+        var askedLook: Look? = null,
+        var askedRect: Box? = null,
+        /** The phone moved to a new view: the name must be checked against the thing's look before it is kept. */
+        var needsRecheck: Boolean = false,
+        /** The check it first appeared on (QUALITY asks the newest thing in the middle first). */
+        var born: Int = 0,
     )
+
+    /** What became of an answer when it came back. */
+    enum class Landing { LANDED, GONE, THING_CHANGED }
 
     var matchIoU = 0.3
     /** Seen on this many checks in a row before it is a real thing (not a flicker). */
     var stableHits = 3
-    /**
-     * QUALITY pacing (Matt 12/22: "It needs to send the picture to the other model faster"): when set, a box near
-     * the middle (TeamGeometry.isCentered) is real after this many checks instead (1 while the phone is steady).
-     */
-    var centerStableHits: Int? = null
+    /** QUALITY with the phone held steady: a thing near the middle is real after this many checks. */
+    var centreStableHits: Int? = null
     /** Dropped after this many checks in a row without it. */
     var maxMisses = 3
     var smoothing = 0.5
-    /** How long an answer is remembered after its thing left the frame, in seconds (about 5, not a minute). */
+    /** How long an answer is remembered after its thing left the frame, in seconds (a minute until 12/22). */
     var rememberSeconds = 5.0
-    /** A live answer is checked again when the box now overlaps where it was answered by less than this ... */
-    var movedIoU = 0.5
-    /** ... or its area grew or shrank by more than this factor. */
-    var resizeFactor = 2.0
 
     private val list = ArrayList<Track>()
     /** A copy of the tracks now. */
     val tracks: List<Track> get() = list.map { it.copy() }
 
-    private data class Recent(val rect: Box, val name: String?, val fingerprint: Fingerprint, val at: Double)
+    private data class Recent(val rect: Box, val name: String?, val look: Look, val time: Double)
     private val recent = ArrayList<Recent>()
     val recentCount: Int get() = recent.size
+    /** Names taken off boxes on the last update because the thing under them changed (for the team log). */
+    var lastForgotten = 0
+        private set
+    private var checkCount = 0
 
-    fun reset() { list.clear(); recent.clear() }
+    fun reset() { list.clear(); recent.clear(); checkCount = 0; lastForgotten = 0 }
 
-    private fun samePlace(r: Box, b: Box) =
-        TeamGeometry.iou(r, b) >= 0.2 || TeamGeometry.covered(b, r) >= 0.5 || TeamGeometry.covered(r, b) >= 0.5
-
-    /** An answer already given for a thing in the same place that also LOOKS the same (live, or left in the last 5 s). */
-    private fun knownAnswer(b: Box, look: Fingerprint?): Pair<Boolean, Track?> {
-        if (look == null) return false to null
-        list.firstOrNull { it.answered && it.fingerprint?.matches(look) == true && samePlace(it.rect, b) }?.let { return true to it }
-        recent.lastOrNull { it.fingerprint.matches(look) && samePlace(it.rect, b) }?.let {
-            return true to Track(0, it.rect, 0, 0, true, true, it.name, fingerprint = it.fingerprint)
-        }
-        return false to null
+    private fun knownAnswer(b: Box, look: Look?): Triple<Boolean, String?, Look?> {
+        if (look == null) return Triple(false, null, null)
+        list.firstOrNull { it.answered && !it.needsRecheck && samePlace(it.rect, b) && (it.look?.matches(look) ?: false) }
+            ?.let { return Triple(true, it.name, it.look) }
+        recent.lastOrNull { samePlace(it.rect, b) && it.look.matches(look) }?.let { return Triple(true, it.name, it.look) }
+        return Triple(false, null, null)
     }
 
     private fun forget(t: Track) {
-        t.asked = false; t.answered = false; t.name = null; t.fingerprint = null; t.answeredRect = null
-    }
-
-    /** Whether a live answer no longer fits its box: moved, resized, or the thing under it looks different. */
-    private fun answerStale(t: Track, look: Fingerprint?): Boolean {
-        val at = t.answeredRect ?: return false
-        if (TeamGeometry.iou(at, t.rect) < movedIoU) return true
-        val a0 = TeamGeometry.area(at); val a1 = TeamGeometry.area(t.rect)
-        if (a0 > 0 && a1 > 0 && (a1 / a0 > resizeFactor || a0 / a1 > resizeFactor)) return true
-        val then = t.fingerprint
-        return then != null && look != null && !then.matches(look)
+        t.asked = false; t.answered = false; t.name = null; t.look = null; t.namedRect = null
+        t.askedLook = null; t.askedRect = null; t.needsRecheck = false
+        lastForgotten += 1
     }
 
     /**
-     * One check's unknown boxes at [now] seconds. [lookOf] gives the fingerprint of what is in a box in this frame
-     * (null when it can't: then no answer is reused and none is dropped for its look). Returns the tracks after.
+     * One check's unknown boxes and, in the same order, how each looks (null when it could not be read). [now] is
+     * the check's time in seconds (by default, a third of a second a check). Returns the tracks after the update.
      */
-    fun update(boxes: List<Box>, now: Double = 0.0, lookOf: (Box) -> Fingerprint? = { null }): List<Track> {
-        val unmatched = boxes.toMutableList()
+    fun update(boxes: List<Box>, looks: List<Look?> = emptyList(), now: Double? = null): List<Track> {
+        checkCount += 1
+        lastForgotten = 0
+        val time = now ?: (checkCount / 3.0)
+        val unmatched = boxes.mapIndexed { i, b -> b to looks.getOrNull(i) }.toMutableList()
         for (t in list) {
             var bestIndex = -1
             var bestIou = 0.0
             for ((j, b) in unmatched.withIndex()) {
-                val v = TeamGeometry.iou(t.rect, b)
+                val v = TeamGeometry.iou(t.rect, b.first)
                 if (v >= matchIoU && v > bestIou) { bestIndex = j; bestIou = v }
             }
             if (bestIndex >= 0) {
-                val b = unmatched.removeAt(bestIndex)
+                val (b, look) = unmatched.removeAt(bestIndex)
                 val s = smoothing; val r = t.rect
                 t.rect = Box(r.x * s + b.x * (1 - s), r.y * s + b.y * (1 - s), r.w * s + b.w * (1 - s), r.h * s + b.h * (1 - s))
                 t.hits += 1
                 t.misses = 0
-                if (t.hits >= stableHits) t.confirmed = true
-                // A name only stays while it still fits what is in the box now.
-                if (t.answered && answerStale(t, lookOf(t.rect))) forget(t)
+                t.lastLook = look
+                if (t.hits >= hitsNeeded(t.rect)) t.confirmed = true
+                if (t.answered) recheck(t, b, look)
             } else {
                 t.misses += 1
                 t.hits = 0
             }
         }
         for (t in list) {
-            val fp = t.fingerprint
-            if (t.misses > maxMisses && t.answered && fp != null) recent.add(Recent(t.rect, t.name, fp, now))
+            val look = t.look
+            if (t.misses > maxMisses && t.answered && !t.needsRecheck && look != null) recent.add(Recent(t.rect, t.name, look, time))
         }
-        recent.removeAll { now - it.at > rememberSeconds }
+        recent.removeAll { time - it.time > rememberSeconds }
         list.removeAll { it.misses > maxMisses }
-        for (b in unmatched) {
-            val t = Track(id = nextId.getAndDecrement(), rect = b, hits = 1, misses = 0, confirmed = stableHits <= 1)
-            val (found, from) = knownAnswer(b, lookOf(b))
-            if (found && from != null) {
-                t.asked = true; t.answered = true; t.name = from.name
-                t.fingerprint = from.fingerprint; t.answeredRect = b
-            }
+        for ((b, look) in unmatched) {
+            val t = Track(id = nextId.getAndDecrement(), rect = b, hits = 1, misses = 0, confirmed = hitsNeeded(b) <= 1)
+            t.lastLook = look
+            t.born = checkCount
+            val (found, name, knownLook) = knownAnswer(b, look)
+            if (found) { t.asked = true; t.answered = true; t.name = name; t.look = knownLook; t.namedRect = b }
             list.add(t)
         }
         return tracks
     }
 
-    /** The phone moved (a pan or a turn): what just left is forgotten, and every live name is checked again. */
-    fun phoneMoved() {
+    /** A named track was seen again: keep its name only if it is still the same thing. */
+    private fun recheck(t: Track, box: Box, look: Look?) {
+        val named = t.look
+        if (named != null && look != null) {
+            if (named.matches(look)) t.needsRecheck = false else forget(t)
+            return
+        }
+        // Nothing to compare: after the phone moved, or once the box moved far from where it was named, the name
+        // can't be trusted.
+        val far = t.namedRect?.let { movedFar(it, box) } ?: false
+        if (t.needsRecheck || far) forget(t)
+    }
+
+    /** The phone was turned to a new view: answers for things that left are forgotten, names on screen checked again. */
+    fun sceneChanged() {
         recent.clear()
-        for (t in list) if (t.answered) forget(t)
+        for (t in list) if (t.answered) t.needsRecheck = true
     }
 
     /** The thing just went under a 601 box (the spotter can name it after all): forget it. */
     fun drop(known: (Box) -> Boolean) { list.removeAll { known(it.rect) } }
 
-    /** A real thing, not a flicker: seen on stableHits checks in a row at some point, and not yet gone. */
-    fun isStable(t: Track): Boolean = t.confirmed || t.hits >= stableHits ||
-        (centerStableHits?.let { t.hits >= it && TeamGeometry.isCentered(t.rect) } ?: false)
+    /** A real thing, not a flicker. */
+    fun isStable(t: Track): Boolean = t.confirmed || t.hits >= hitsNeeded(t.rect)
 
-    /** What is drawn and spoken: stable things, except ones the describer was unsure about. */
-    fun visible(): List<Track> = list.filter { isStable(it) && !(it.answered && it.name == null) }.map { it.copy() }
+    fun hitsNeeded(rect: Box): Int {
+        val quick = centreStableHits
+        if (quick != null && TeamPace.nearMiddle(rect)) return min(quick, stableHits)
+        return stableHits
+    }
 
-    fun markAsked(id: Long) { list.firstOrNull { it.id == id }?.asked = true }
+    /** What is drawn and spoken: stable things, except unsure ones and names waiting to be checked after a new view. */
+    fun visible(): List<Track> = list.filter { isStable(it) && !(it.answered && it.name == null) }.map { t ->
+        if (t.needsRecheck) t.copy(name = null) else t.copy()
+    }
 
-    /**
-     * The describer's answer lands on its track (if the track is still there and was not sent to be asked again
-     * meanwhile). [look] is how the asked crop looked; it is what later boxes must match to reuse the answer.
-     */
-    fun setName(name: String?, id: Long, look: Fingerprint? = null): Boolean {
-        val t = list.firstOrNull { it.id == id } ?: return false
-        if (!t.asked) return false   // forgotten while the question ran (moved, resized, phone turned): asked again
+    /** The describer is asked about this track now: what the box shows now is what the answer will be for. */
+    fun markAsked(id: Long) {
+        val t = list.firstOrNull { it.id == id } ?: return
+        t.asked = true
+        t.askedLook = t.lastLook
+        t.askedRect = t.rect
+    }
+
+    /** The describer's answer lands on its track, if the track is still there and still shows what was asked about. */
+    fun land(name: String?, id: Long): Landing {
+        val t = list.firstOrNull { it.id == id } ?: return Landing.GONE
+        val asked = t.askedLook; val now = t.lastLook
+        if (asked != null && now != null && !asked.matches(now)) { forget(t); return Landing.THING_CHANGED }
+        if (asked == null && t.needsRecheck) { forget(t); return Landing.THING_CHANGED }
+        t.asked = true
         t.answered = true
         t.name = name
-        t.fingerprint = look
-        t.answeredRect = t.rect
-        return true
+        t.look = t.askedLook ?: t.lastLook
+        t.namedRect = t.askedRect ?: t.rect
+        t.needsRecheck = false
+        return Landing.LANDED
     }
+
+    /** [land] for callers that only need to know whether it landed. */
+    fun setName(name: String?, id: Long): Boolean = land(name, id) == Landing.LANDED
 
     fun track(id: Long): Track? = list.firstOrNull { it.id == id }?.copy()
 
     companion object {
         private val nextId = AtomicLong(-1_000_000L)
+
+        fun samePlace(r: Box, b: Box) =
+            TeamGeometry.iou(r, b) >= 0.2 || TeamGeometry.covered(b, r) >= 0.5 || TeamGeometry.covered(r, b) >= 0.5
+
+        /** The box moved more than half its size or grew or shrank more than twice since [a]. */
+        fun movedFar(a: Box, b: Box): Boolean {
+            val size = max(max(a.w, a.h), 0.0001)
+            val moved = hypot(a.midX - b.midX, a.midY - b.midY) / size
+            val areaA = TeamGeometry.area(a); val areaB = TeamGeometry.area(b)
+            if (areaA <= 0 || areaB <= 0) return true
+            val ratio = areaB / areaA
+            return moved > 0.5 || ratio > 2 || ratio < 0.5
+        }
+    }
+}
+
+/**
+ * How fast the team works (Matt 12/22: "It needs to send the picture to the other model faster"). QUALITY on a cool
+ * phone goes quicker; FAST and BASIC keep the 12/19 pace. The iPhone's TeamPace (d5e14f9), same numbers.
+ */
+object TeamPace {
+    const val QUALITY_COOL_GAP = 0.1
+    const val QUALITY_WARM_GAP = 0.6
+    const val QUALITY_CHECKS_PER_SECOND = 5.0
+    const val CHECKS_PER_SECOND = 3.0
+    const val QUALITY_OUTLINER_DUTY = 2.0
+    const val OUTLINER_DUTY = 3.0
+    /** Gyro under this (rad/s): the phone is held steady. */
+    const val STEADY_ROTATION = 0.35
+    /** Gyro over this (rad/s): a quick turn, counted as a new view for the name check. */
+    const val TURNING_ROTATION = 1.2
+    /** Near the middle: the box centre within this of the frame's middle on both axes. */
+    const val MIDDLE = 0.2
+
+    fun isCool(t: Thermal) = t == Thermal.NOMINAL || t == Thermal.FAIR
+    fun nearMiddle(r: Box) = kotlin.math.abs(r.midX - 0.5) <= MIDDLE && kotlin.math.abs(r.midY - 0.5) <= MIDDLE
+    fun steady(rotationRate: Double?) = rotationRate?.let { it < STEADY_ROTATION } ?: false
+
+    fun minGap(level: PhoneLevel, outlining: Boolean, thermal: Thermal): Double {
+        if (level != PhoneLevel.QUALITY || !outlining) return TeamAskPlanner().minGap
+        return if (isCool(thermal)) QUALITY_COOL_GAP else QUALITY_WARM_GAP
+    }
+
+    fun stableHits(level: PhoneLevel) = if (level == PhoneLevel.QUALITY) 2 else 3
+    fun centreStableHits(level: PhoneLevel, steady: Boolean): Int? = if (level == PhoneLevel.QUALITY && steady) 1 else null
+
+    fun checkInterval(level: PhoneLevel, outlinerSeconds: Double?, thermal: Thermal): Double {
+        val quick = level == PhoneLevel.QUALITY && isCool(thermal)
+        val base = 1 / (if (quick) QUALITY_CHECKS_PER_SECOND else CHECKS_PER_SECOND)
+        val s = outlinerSeconds ?: return base
+        return max(base, (if (quick) QUALITY_OUTLINER_DUTY else OUTLINER_DUTY) * s)
     }
 }
 
 /**
  * When the describer may be asked, and about what. One question at a time; a gap after each answer as long as
- * the answer took (at least [minGap]), so a slow phone asks less often and the describer never runs flat out.
- * Times are in seconds.
+ * the answer took (at least [minGap]), so a slow phone asks less often. Times are in seconds.
  */
 class TeamAskPlanner {
     var minGap = 1.5
@@ -342,29 +419,24 @@ class TeamAskPlanner {
 
     /** FAST phones: one question at a time, always about the stable, never-asked thing nearest the middle. */
     var centerOnly = false
+    /** QUALITY: the newest thing near the middle (where the person just pointed) is asked before older outlines. */
+    var newestNearMiddleFirst = false
 
-    /**
-     * QUALITY pacing (Matt 12/22): a thing not seen on the latest check has left the frame and is not asked (its
-     * place in the queue is dropped), and with [centerOnly] the newest thing in the middle is asked before older
-     * queued ones. Track IDs count down, so the newest has the smallest ID.
-     */
-    var qualityPacing = false
-
-    /** How long to wait after an answer that took [seconds]: the same again, inside min..max, doubled when hot. */
     fun gap(afterAnswerTaking: Double, hot: Boolean): Double {
         val g = min(maxGap, max(minGap, afterAnswerTaking))
         return if (hot) min(maxGap * 2, g * 2) else g
     }
 
-    /** The track to ask about now, or null. */
     fun next(now: Double, tracks: List<UnknownTracker.Track>, isStable: (UnknownTracker.Track) -> Boolean): UnknownTracker.Track? {
         if (inFlight != null || now < nextAllowed) return null
-        var open = tracks.filter { !it.asked && it.name == null && isStable(it) }
-        if (qualityPacing) open = open.filter { it.misses == 0 }
-        if (centerOnly) {
-            if (qualityPacing) open.filter { TeamGeometry.isCentered(it.rect) }.minByOrNull { it.id }?.let { return it }
-            return TeamGeometry.nearestCenter(open)
+        // Only things seen on this check: one that left the frame would be asked about with a crop of what is there now.
+        val open = tracks.filter { !it.asked && it.name == null && it.misses == 0 && isStable(it) }
+        if (newestNearMiddleFirst) {
+            open.filter { TeamPace.nearMiddle(it.rect) }
+                .maxWithOrNull(compareBy<UnknownTracker.Track> { it.born }.thenBy { TeamGeometry.priority(it.rect) })
+                ?.let { return it }
         }
+        if (centerOnly) return TeamGeometry.nearestCenter(open)
         return open.maxByOrNull { TeamGeometry.priority(it.rect) }
     }
 
@@ -377,17 +449,17 @@ class TeamAskPlanner {
         nextAllowed = now + gap(seconds, hot)
     }
 
-    /** The describer gave no answer (model missing or failed): try again later, never give up for the session. */
     fun failed(now: Double) {
         inFlight = null
         failures += 1
         nextAllowed = now + min(maxBackoff, firstBackoff * 2.0.pow(failures - 1))
     }
 
-    /** An answer to a question asked before the last reset: the question is over, nothing else changes. */
     fun finishedStale() { inFlight = null }
 
-    /** A fresh start. A question still running keeps [inFlight] set, so a new one never runs beside it. */
+    /** The phone was turned to a new view: the next question may go at once, about what is in front of it now. */
+    fun sceneChanged(now: Double) { nextAllowed = min(nextAllowed, now) }
+
     fun reset() { nextAllowed = 0.0; lastAnswerSeconds = null; failures = 0 }
 }
 
