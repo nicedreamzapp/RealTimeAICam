@@ -191,8 +191,39 @@ class NarratorEngine private constructor(private val appContext: Context) {
         return describeOnce(photo, question, system, maxTokens)
     }
 
+    /** Answers on the model right now (the phone self-test never starts beside one). */
+    @Volatile var answering = 0
+        private set
+
+    /** The last pass's whole time inside the model in ms, by the engine's own clock (0 = not reported). */
+    @Volatile var lastTotalMs = 0.0
+        private set
+
+    /** What the team's describer said about one crop, how long the model took, and which level answered. */
+    data class Named(val answer: String, val seconds: Double, val level: String)
+
+    /**
+     * The team's "what's this?" (Matt 12/18, same as the iPhone's nameObject): one small crop the 601 has no name
+     * for, answered in a few words (10 tokens), no retries: an unsure or empty answer just means silence. Timed by
+     * the engine's own clock, not time spent queued behind another answer. Blocking; null when there is no model
+     * or it failed.
+     */
+    @Synchronized
+    fun nameObject(crop: File, system: String, question: String): Named? {
+        if (stopRequested) return null
+        if (!ensureLoaded()) return null
+        if (stopRequested) return null
+        val started = System.nanoTime()
+        val text = describeOnce(crop, question, system, 10)
+        if (text.isBlank()) return null
+        val seconds = if (lastTotalMs > 0) lastTotalMs / 1000 else (System.nanoTime() - started) / 1e9
+        return Named(text, seconds, loadedLevel?.key ?: "?")
+    }
+
     private fun describeOnce(photo: File, question: String, system: String, maxTokens: Int = MAX_TOKENS): String {
         lastHitTokenLimit = false
+        lastTotalMs = 0.0
+        answering++
         return try {
             NarratorNative.nativeDescribe(
                 handle, photo.absolutePath,
@@ -204,12 +235,15 @@ class NarratorEngine private constructor(private val appContext: Context) {
                 val f = stats.split(",").map { it.trim().toDoubleOrNull() ?: 0.0 }
                 val ttft = f.getOrElse(0) { 0.0 }; val total = f.getOrElse(1) { 0.0 }; val gen = f.getOrElse(4) { 0.0 }
                 lastPassSeconds = (ttft + (total - ttft) * minOf(1.0, 120.0 / maxOf(gen, 1.0))) / 1000
+                lastTotalMs = total
                 lastHitTokenLimit = hitLimit(stats, maxTokens)
                 if (recordStats) statsLog.add(stats)
             }
         } catch (t: Throwable) {
             Log.e(TAG, "describe failed", t)
             ""
+        } finally {
+            answering--
         }
     }
 
