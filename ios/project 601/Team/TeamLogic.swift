@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import Vision
 
 // The team (Matt 12/18, approved plan): "1. The spotter watches constantly and calls out what it knows,
 // instantly: 'chair, on your left.' 2. When the spotter sees something it doesn't have a name for, it points
@@ -81,73 +82,70 @@ enum TeamGeometry {
     }
 }
 
-/// How a thing looks, coarsely: the average colour of each cell of a small grid over its box (Matt 12/22: names
-/// stuck to the wrong things as the camera moved, "it's still saying it's a toilet" while pointed at a hairbrush).
-/// A name is kept or reused only while the thing under the box still looks like the thing that was named.
+/// How a thing looks (Matt 12/22: names stuck to the wrong things as the camera moved, "it's still saying it's a
+/// toilet" while pointed at a hairbrush). A name is kept or reused only while the thing under the box still looks
+/// like the thing that was named.
+///
+/// The real look is Apple's Vision feature print of the box's crop (VNGenerateImageFeaturePrintRequest, part of
+/// iOS, nothing downloaded). Measured on real photo crops (TeamLookPhotoTests, 12/23): the same thing shifted or a
+/// stop darker or brighter is 0.13 to 0.44 apart; different things, even look-alike colours (a white toilet and a
+/// white nightstand, a beige bed and beige pillows), are 0.90 to 1.17 apart. `sameThing` sits between. About 3 ms a
+/// crop warm on the Mac. `vector` is a stand-in for plain unit tests.
 struct Look: Equatable {
-    /// Cells across and down.
-    static let grid = 4
-    /// Mean difference (0...1 per colour channel) at or under which two looks are the same thing. A flicker or a
-    /// small move of the same thing stays well under it; a different thing in the same place goes over it.
-    static let sameThing: Float = 0.12
+    enum Kind: Equatable {
+        case print(VNFeaturePrintObservation)
+        case vector([Float])
+    }
+    let kind: Kind
 
-    /// `grid * grid * 3` values, 0...1, row by row, RGB.
-    let values: [Float]
+    static let sameThing: Float = 0.6
+
+    init(print: VNFeaturePrintObservation) { kind = .print(print) }
+    /// Tests: values 0...1; their mean difference times 5 is the distance.
+    init(values: [Float]) { kind = .vector(values) }
 
     static func distance(_ a: Look, _ b: Look) -> Float {
-        guard a.values.count == b.values.count, !a.values.isEmpty else { return 1 }
-        var sum: Float = 0
-        for i in a.values.indices { sum += abs(a.values[i] - b.values[i]) }
-        return sum / Float(a.values.count)
+        switch (a.kind, b.kind) {
+        case let (.print(x), .print(y)):
+            var d: Float = 0
+            return (try? x.computeDistance(&d, to: y)) != nil ? d : .infinity
+        case let (.vector(x), .vector(y)):
+            guard x.count == y.count, !x.isEmpty else { return .infinity }
+            var sum: Float = 0
+            for i in x.indices { sum += abs(x[i] - y[i]) }
+            return sum / Float(x.count) * 5
+        default:
+            return .infinity
+        }
     }
 
     func matches(_ other: Look) -> Bool { Look.distance(self, other) <= Look.sameThing }
-}
 
-/// A small RGBA picture of the whole frame (about 96 px wide), made once per check. Looks are read from it
-/// on the CPU, so a box costs a few hundred additions, not a render.
-struct Thumb {
-    let width: Int
-    let height: Int
-    /// RGBA, 8 bits a channel, row by row from the top.
-    let rgba: [UInt8]
-
-    /// The look of `rect` (top-left normalised), or nil when it covers less than one pixel a cell.
-    func look(_ rect: CGRect, grid: Int = Look.grid) -> Look? {
-        let r = rect.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
-        guard !r.isNull, width > 0, height > 0, rgba.count >= width * height * 4 else { return nil }
-        let x0 = Int((r.minX * CGFloat(width)).rounded(.down)), x1 = Int((r.maxX * CGFloat(width)).rounded(.up))
-        let y0 = Int((r.minY * CGFloat(height)).rounded(.down)), y1 = Int((r.maxY * CGFloat(height)).rounded(.up))
-        let w = min(width, x1) - x0, h = min(height, y1) - y0
-        guard w >= grid, h >= grid else { return nil }
-        var values = [Float](repeating: 0, count: grid * grid * 3)
-        for gy in 0 ..< grid {
-            let ya = y0 + gy * h / grid, yb = y0 + (gy + 1) * h / grid
-            for gx in 0 ..< grid {
-                let xa = x0 + gx * w / grid, xb = x0 + (gx + 1) * w / grid
-                var sr = 0, sg = 0, sb = 0
-                for y in ya ..< yb {
-                    var i = (y * width + xa) * 4
-                    for _ in xa ..< xb { sr += Int(rgba[i]); sg += Int(rgba[i + 1]); sb += Int(rgba[i + 2]); i += 4 }
-                }
-                let n = Float(max(1, (yb - ya) * (xb - xa))) * 255
-                let c = (gy * grid + gx) * 3
-                values[c] = Float(sr) / n; values[c + 1] = Float(sg) / n; values[c + 2] = Float(sb) / n
-            }
-        }
-        return Look(values: values)
+    /// The feature print of a crop, or nil if Vision could not make one.
+    static func of(_ crop: CGImage) -> Look? {
+        let request = VNGenerateImageFeaturePrintRequest()
+        guard (try? VNImageRequestHandler(cgImage: crop, options: [:]).perform([request])) != nil,
+              let print = request.results?.first else { return nil }
+        return Look(print: print)
     }
-
-    /// The whole frame's look (a finer grid), to notice the phone being turned to a new view.
-    var sceneLook: Look? { look(CGRect(x: 0, y: 0, width: 1, height: 1), grid: 8) }
 }
 
-/// Keeps an ID on each unknown thing across the low-rate saliency checks, so a thing is asked about once and its
-/// answer stays on it, but only while it is the same thing: each answer keeps the look of what was named (Look),
-/// and a box that now shows something else (the phone panned, the box slid onto a neighbour, a new thing took the
-/// old one's place) loses the name and is asked about fresh. (ObjectTracker is the spotter's: a singleton on the
-/// 601's own frame clock that matches by class name, which an unknown thing does not have yet. This one also
-/// carries the question and the answer.)
+/// Which way the phone points (CMAttitude's quaternion), to notice a slow pan that no single check would.
+struct Heading: Equatable {
+    var x, y, z, w: Double
+    /// The angle between two headings, in radians.
+    static func angle(_ a: Heading, _ b: Heading) -> Double {
+        let dot = abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w)
+        return 2 * acos(min(1, dot))
+    }
+}
+
+/// Keeps an ID on each unknown thing across the low-rate checks, so a thing is asked about once and its answer
+/// stays on it, but only while it is the same thing: each answer keeps the look of what was named (Look) and where
+/// the phone pointed (Heading). A box that now shows something else (the phone panned, the box slid onto a
+/// neighbour, a new thing took the old one's place) loses the name and is asked about fresh, and a name is never
+/// reused without a look to check it against. (ObjectTracker is the spotter's: it matches by class name, which an
+/// unknown thing does not have yet. This one also carries the question and the answer.)
 struct UnknownTracker {
     struct Track: Equatable {
         let id: UUID
@@ -158,48 +156,55 @@ struct UnknownTracker {
         var answered = false   // the describer's answer came back
         var name: String?      // the describer's answer; nil while unknown or when it was unsure
         var confirmed = false  // reached `stableHits` once; a missed check or two no longer hides it
-        /// How the thing looked when it was named (or when the answer was last checked against it).
+        /// How the thing looked when it was named (or last checked), and where the phone pointed then.
         var look: Look? = nil
-        /// Where it was when named; a big move or size change with no look to check against loses the name.
         var namedRect: CGRect? = nil
-        /// How the box looked on the last check it was seen.
+        var namedHeading: Heading? = nil
+        /// How the box looked on the last check it was seen (nil when no look was taken that check), and where the
+        /// phone pointed then.
         var lastLook: Look? = nil
-        /// What was in the box when the describer was asked (its answer is only for that).
+        var lastHeading: Heading? = nil
+        /// The look of the crop actually sent to the describer, and where the phone pointed then.
         var askedLook: Look? = nil
         var askedRect: CGRect? = nil
-        /// The phone moved to a new view: the name must be checked against the thing's look before it is kept.
+        var askedHeading: Heading? = nil
+        /// Missed a check since it was asked about: the answer may be for something that left.
+        var missedSinceAsk = false
+        /// The name must be checked against the thing's look before it is shown or kept.
         var needsRecheck = false
+        /// Checks spent waiting for a look while `needsRecheck`.
+        var recheckWaits = 0
         /// The check it first appeared on (bigger = newer).
         var born = 0
     }
 
     /// What became of an answer when it came back.
     enum Landing: Equatable {
-        /// It is on its track now.
         case landed
-        /// The track is gone.
         case gone
-        /// The box shows something else now (the camera moved while the describer thought): not used, asked again.
+        /// The box shows something else now, it went missing, or the phone turned while the describer thought: not
+        /// used, asked again.
         case thingChanged
     }
 
     var matchIoU: CGFloat = 0.3
     /// Seen on this many checks in a row before it is a real thing (not a flicker) and may be shown or asked about.
     var stableHits = 3
-    /// When set (QUALITY with the phone held steady, TeamPace), a thing near the middle needs only this many.
-    var centreStableHits: Int?
     /// Dropped after this many checks in a row without it.
     var maxMisses = 3
     var smoothing: CGFloat = 0.5
-    /// How long an answer is remembered after its thing left the frame, in seconds (was about a minute until 12/22,
-    /// which let names land on other things in the same spot of the screen).
+    /// How long an answer is remembered after its thing left the frame, in seconds (was about a minute until 12/22).
     var rememberSeconds: TimeInterval = 5
+    /// The phone turned this far (radians, about 17 degrees) since a name was given: check it again.
+    var maxTurn = 0.3
+    /// Checks a name may wait for a look while it needs checking before it is dropped and asked again.
+    var maxRecheckWaits = 3
 
     private(set) var tracks: [Track] = []
-    /// Answers for things that just left: saliency flickers, and a thing that drops out for a moment comes back
-    /// as a new track. It takes the old answer (a name or "unsure") instead of being asked again, if it looks the
-    /// same (the 12/18 ceiling panel asked 11 times in 2 minutes).
-    private(set) var recent: [(rect: CGRect, name: String?, look: Look, time: TimeInterval)] = []
+    /// Answers for things that just left: a thing that drops out for a moment comes back as a new track and takes the
+    /// old answer (a name or "unsure") instead of being asked again, if it is in the same place, looks the same and
+    /// the phone hasn't turned away (the 12/18 ceiling panel asked 11 times in 2 minutes).
+    private(set) var recent: [(rect: CGRect, name: String?, look: Look, heading: Heading?, time: TimeInterval)] = []
     /// Names taken off boxes on the last update because the thing under them changed (for the team log).
     private(set) var lastForgotten = 0
     private var checkCount = 0
@@ -220,35 +225,47 @@ struct UnknownTracker {
         return moved > 0.5 || ratio > 2 || ratio < 0.5
     }
 
-    /// An answer already given for this same thing: in the same place AND looking the same (a live track or one
-    /// that just left). With no look, nothing is reused: it is asked.
-    private func knownAnswer(for b: CGRect, look: Look?) -> (found: Bool, name: String?, look: Look?) {
+    private func turned(from h: Heading?, to now: Heading?) -> Bool {
+        guard let h, let now else { return false }
+        return Heading.angle(h, now) > maxTurn
+    }
+
+    /// Which of this check's boxes need a look (Look.of on their crop): ones on a thing with an answer or a question
+    /// out, or in the place of an answer that just left. Others don't, so the feature prints stay few.
+    func wantsLook(_ boxes: [CGRect]) -> [Bool] {
+        boxes.map { b in
+            tracks.contains { ($0.answered || $0.asked) && Self.samePlace($0.rect, b) }
+                || recent.contains { Self.samePlace($0.rect, b) }
+        }
+    }
+
+    /// An answer already given for this same thing: same place, same look, phone not turned away.
+    private func knownAnswer(for b: CGRect, look: Look?, heading: Heading?) -> (found: Bool, name: String?, look: Look?) {
         guard let look else { return (false, nil, nil) }
         if let t = tracks.first(where: { $0.answered && !$0.needsRecheck && Self.samePlace($0.rect, b)
-            && ($0.look.map { $0.matches(look) } ?? false) }) {
+            && ($0.look.map { $0.matches(look) } ?? false) && !turned(from: $0.namedHeading, to: heading) }) {
             return (true, t.name, t.look)
         }
-        if let r = recent.last(where: { Self.samePlace($0.rect, b) && $0.look.matches(look) }) { return (true, r.name, r.look) }
+        if let r = recent.last(where: { Self.samePlace($0.rect, b) && $0.look.matches(look) && !turned(from: $0.heading, to: heading) }) {
+            return (true, r.name, r.look)
+        }
         return (false, nil, nil)
     }
 
-    /// Takes the answer off a track: what is in the box now is asked about fresh.
     private mutating func forget(_ i: Int) {
-        tracks[i].asked = false
-        tracks[i].answered = false
-        tracks[i].name = nil
-        tracks[i].look = nil
-        tracks[i].namedRect = nil
-        tracks[i].askedLook = nil
-        tracks[i].askedRect = nil
-        tracks[i].needsRecheck = false
+        let id = tracks[i].id, rect = tracks[i].rect, hits = tracks[i].hits, misses = tracks[i].misses
+        let confirmed = tracks[i].confirmed, born = tracks[i].born, last = tracks[i].lastLook
+        var t = Track(id: id, rect: rect, hits: hits, misses: misses, confirmed: confirmed)
+        t.born = born; t.lastLook = last; t.lastHeading = tracks[i].lastHeading
+        tracks[i] = t
         lastForgotten += 1
     }
 
-    /// One check's unknown boxes and, in the same order, how each looks (nil when it could not be read). `now` is
-    /// the check's time in seconds (by default, a third of a second a check). Returns the tracks after the update.
+    /// One check's unknown boxes and, in the same order, how each looks (nil when no look was taken). `now` is the
+    /// check's time in seconds (by default a third of a second a check); `heading` where the phone points.
     @discardableResult
-    mutating func update(with boxes: [CGRect], looks: [Look?] = [], now: TimeInterval? = nil) -> [Track] {
+    mutating func update(with boxes: [CGRect], looks: [Look?] = [], now: TimeInterval? = nil,
+                         heading: Heading? = nil) -> [Track] {
         checkCount += 1
         lastForgotten = 0
         let time = now ?? Double(checkCount) / 3
@@ -267,45 +284,57 @@ struct UnknownTracker {
                 tracks[i].hits += 1
                 tracks[i].misses = 0
                 tracks[i].lastLook = b.look
-                if tracks[i].hits >= hitsNeeded(tracks[i].rect) { tracks[i].confirmed = true }
-                if tracks[i].answered { recheck(i, box: b.rect, look: b.look) }
+                tracks[i].lastHeading = heading ?? tracks[i].lastHeading
+                if tracks[i].hits >= stableHits { tracks[i].confirmed = true }
+                if tracks[i].answered { recheck(i, box: b.rect, look: b.look, heading: heading) }
             } else {
                 tracks[i].misses += 1
                 tracks[i].hits = 0
+                tracks[i].lastLook = nil
+                if tracks[i].asked && !tracks[i].answered { tracks[i].missedSinceAsk = true }
             }
         }
         for t in tracks where t.misses > maxMisses && t.answered && !t.needsRecheck {
-            if let look = t.look { recent.append((t.rect, t.name, look, time)) }
+            if let look = t.look { recent.append((t.rect, t.name, look, t.namedHeading, time)) }
         }
         recent.removeAll { time - $0.time > rememberSeconds }
         tracks.removeAll { $0.misses > maxMisses }
         for b in unmatched {
-            var t = Track(id: UUID(), rect: b.rect, hits: 1, misses: 0, confirmed: hitsNeeded(b.rect) <= 1)
+            var t = Track(id: UUID(), rect: b.rect, hits: 1, misses: 0, confirmed: stableHits <= 1)
             t.lastLook = b.look
+            t.lastHeading = heading
             t.born = checkCount
-            let known = knownAnswer(for: b.rect, look: b.look)
+            let known = knownAnswer(for: b.rect, look: b.look, heading: heading)
             if known.found {
-                t.asked = true; t.answered = true; t.name = known.name; t.look = known.look; t.namedRect = b.rect
+                t.asked = true; t.answered = true; t.name = known.name; t.look = known.look
+                t.namedRect = b.rect; t.namedHeading = heading
             }
             tracks.append(t)
         }
         return tracks
     }
 
-    /// A named track was seen again: keep its name only if it is still the same thing.
-    private mutating func recheck(_ i: Int, box: CGRect, look: Look?) {
-        if let named = tracks[i].look, let look {
-            if named.matches(look) { tracks[i].needsRecheck = false } else { forget(i) }
+    /// A named track was seen again: keep its name only while it is still the same thing.
+    private mutating func recheck(_ i: Int, box: CGRect, look: Look?, heading: Heading?) {
+        if turned(from: tracks[i].namedHeading, to: heading) { tracks[i].needsRecheck = true }
+        if let look {
+            guard let named = tracks[i].look, named.matches(look) else { forget(i); return }
+            // Same thing: the check counts from here.
+            tracks[i].needsRecheck = false
+            tracks[i].recheckWaits = 0
+            tracks[i].namedHeading = heading ?? tracks[i].namedHeading
+            tracks[i].namedRect = box
             return
         }
-        // Nothing to compare: after the phone moved, or once the box has moved far from where it was named, the
-        // name can't be trusted.
-        let far = tracks[i].namedRect.map { Self.movedFar(from: $0, to: box) } ?? false
-        if tracks[i].needsRecheck || far { forget(i) }
+        if let named = tracks[i].namedRect, Self.movedFar(from: named, to: box) { tracks[i].needsRecheck = true }
+        if tracks[i].needsRecheck {
+            tracks[i].recheckWaits += 1
+            if tracks[i].recheckWaits > maxRecheckWaits { forget(i) }
+        }
     }
 
-    /// The phone was turned to a new view (the whole frame changed): answers for things that left are forgotten,
-    /// and every name on screen must match its thing's look again before it is kept.
+    /// The phone turned quickly to a new view: answers for things that left are forgotten, and every name on screen
+    /// must match its thing's look again before it is shown or kept.
     mutating func sceneChanged() {
         recent.removeAll()
         for i in tracks.indices where tracks[i].answered { tracks[i].needsRecheck = true }
@@ -314,52 +343,48 @@ struct UnknownTracker {
     /// The thing just went under a 601 box (the spotter can name it after all): forget it.
     mutating func drop(where known: (CGRect) -> Bool) { tracks.removeAll { known($0.rect) } }
 
-    /// A real thing, not a flicker: seen on `stableHits` checks in a row at some point, and not yet gone
-    /// (`maxMisses`). One missed saliency check does not make a box blink off.
-    func isStable(_ t: Track) -> Bool { t.confirmed || t.hits >= hitsNeeded(t.rect) }
+    func isStable(_ t: Track) -> Bool { t.confirmed || t.hits >= stableHits }
 
-    /// Checks in a row a thing at `rect` must be seen before it counts.
-    func hitsNeeded(_ rect: CGRect) -> Int {
-        if let quick = centreStableHits, TeamPace.nearMiddle(rect) { return min(quick, stableHits) }
-        return stableHits
-    }
-
-    /// What is drawn and spoken: stable things, except ones the describer was unsure about (no "?" box that
-    /// never gets a name) and names waiting to be checked after the phone moved.
+    /// What is drawn and spoken: stable things, except ones the describer was unsure about, and names waiting to be
+    /// checked shown as unknown boxes until their look checks out.
     func visible() -> [Track] {
         tracks.filter { isStable($0) && !($0.answered && $0.name == nil) }.map { t in
             guard t.needsRecheck else { return t }
-            var u = t; u.name = nil; return u   // shown as an unknown box until its look is checked
+            var u = t; u.name = nil; return u
         }
     }
 
-    /// The describer is asked about this track now: what the box shows now is what the answer will be for.
-    mutating func markAsked(_ id: UUID) {
+    /// The describer is asked about this track now, with a crop that looks like `look`.
+    mutating func markAsked(_ id: UUID, look: Look? = nil, heading: Heading? = nil) {
         guard let i = tracks.firstIndex(where: { $0.id == id }) else { return }
         tracks[i].asked = true
-        tracks[i].askedLook = tracks[i].lastLook
+        tracks[i].askedLook = look ?? tracks[i].lastLook
         tracks[i].askedRect = tracks[i].rect
+        tracks[i].askedHeading = heading ?? tracks[i].lastHeading
+        tracks[i].missedSinceAsk = false
     }
 
-    /// The describer's answer lands on its track, if the track is still there and still shows what was asked about.
+    /// The describer's answer lands on its track only if the track is still there, was seen on every check since,
+    /// the phone hasn't turned away, and (when a look was taken since) it still looks like the crop that was sent.
     @discardableResult
-    mutating func land(_ name: String?, for id: UUID) -> Landing {
+    mutating func land(_ name: String?, for id: UUID, heading: Heading? = nil) -> Landing {
         guard let i = tracks.firstIndex(where: { $0.id == id }) else { return .gone }
-        if let asked = tracks[i].askedLook, let now = tracks[i].lastLook, !asked.matches(now) {
-            forget(i)
-            return .thingChanged
-        }
-        if tracks[i].askedLook == nil, tracks[i].needsRecheck { forget(i); return .thingChanged }
+        let t = tracks[i]
+        var changed = t.missedSinceAsk || turned(from: t.askedHeading, to: heading)
+        if let asked = t.askedLook, let now = t.lastLook, !asked.matches(now) { changed = true }
+        if let asked = t.askedRect, Self.movedFar(from: asked, to: t.rect) { changed = true }
+        if changed { forget(i); return .thingChanged }
         tracks[i].asked = true
         tracks[i].answered = true
         tracks[i].name = name
-        tracks[i].look = tracks[i].askedLook ?? tracks[i].lastLook
-        tracks[i].namedRect = tracks[i].askedRect ?? tracks[i].rect
+        tracks[i].look = t.askedLook ?? t.lastLook
+        tracks[i].namedRect = t.askedRect ?? t.rect
+        tracks[i].namedHeading = t.askedHeading ?? t.lastHeading ?? heading
         tracks[i].needsRecheck = false
+        tracks[i].recheckWaits = 0
         return .landed
     }
 
-    /// `land` for callers that only need to know whether it landed.
     @discardableResult
     mutating func setName(_ name: String?, for id: UUID) -> Bool { land(name, for: id) == .landed }
 
@@ -367,8 +392,8 @@ struct UnknownTracker {
 }
 
 /// How fast the team goes (Matt 12/22: "It needs to send the picture to the other model faster"). QUALITY, on a
-/// cool phone, checks up to 5 times a second, asks again 0.1 s after an answer and asks about a new thing in the
-/// middle the first check it is seen while the phone is held steady; the live heat and fps step down (PhoneLevel)
+/// cool phone (thermal nominal), checks up to 5 times a second, asks again 0.1 s after an answer, and counts a new
+/// thing after 2 checks; the live heat and fps step down (PhoneLevel)
 /// stays the safety net. FAST and BASIC keep the 12/19 pace.
 enum TeamPace {
     /// QUALITY with the outliner: the gap after an answer on a cool phone, and on a warm one.
@@ -380,17 +405,17 @@ enum TeamPace {
     /// The outliner runs at most once per this many of its own frame times (QUALITY cool: half the time).
     static let qualityOutlinerDuty = 2.0
     static let outlinerDuty = 3.0
-    /// The phone counts as held steady under this rotation (rad/s), and as turned to a new view over `turning`.
-    static let steadyRotation = 0.35
+    /// The phone turning faster than this (rad/s) counts as a new view.
     static let turningRotation = 1.2
+    /// Feature prints taken a check, at most (about 3 ms each warm on the Mac).
+    static let maxLooksPerCheck = 6
     /// A thing whose centre is within this of the frame's centre (each way) is "in the middle".
     static let middle: CGFloat = 0.2
 
-    static func isCool(_ thermal: ProcessInfo.ThermalState) -> Bool { thermal == .nominal || thermal == .fair }
+    /// Nominal only (review 12/23): the faster pace backs off at the first sign of warmth.
+    static func isCool(_ thermal: ProcessInfo.ThermalState) -> Bool { thermal == .nominal }
 
     static func nearMiddle(_ r: CGRect) -> Bool { abs(r.midX - 0.5) <= middle && abs(r.midY - 0.5) <= middle }
-
-    static func steady(rotationRate: Double?) -> Bool { rotationRate.map { $0 < steadyRotation } ?? false }
 
     /// The describer gap after an answer (the planner's minimum).
     static func minGap(level: PhoneLevel, outlining: Bool, thermal: ProcessInfo.ThermalState) -> TimeInterval {
@@ -398,9 +423,8 @@ enum TeamPace {
         return isCool(thermal) ? qualityCoolGap : qualityWarmGap
     }
 
-    /// Checks in a row before a thing counts: QUALITY 2, or 1 in the middle with the phone steady; elsewhere 3.
+    /// Checks in a row before a thing counts: QUALITY 2 (never 1: a one-check blip is not asked about), elsewhere 3.
     static func stableHits(level: PhoneLevel) -> Int { level == .quality ? 2 : 3 }
-    static func centreStableHits(level: PhoneLevel, steady: Bool) -> Int? { level == .quality && steady ? 1 : nil }
 
     /// Seconds between checks. `outlinerSeconds`: the outliner's smoothed time a frame while it runs.
     static func checkInterval(level: PhoneLevel, outlinerSeconds: Double?, thermal: ProcessInfo.ThermalState) -> TimeInterval {

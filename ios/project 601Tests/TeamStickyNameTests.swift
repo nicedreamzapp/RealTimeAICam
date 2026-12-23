@@ -5,12 +5,12 @@ import Testing
 
 /// Matt 12/22: "pointing it toward a hairbrush and different things, and it's still saying it's a toilet", "it saw a
 /// pink Barbie shampoo thing and it wanted to call other objects that same thing". A name stays only with the thing
-/// it was given to.
+/// it was given to. Plain-logic stand-in looks here; TeamLookPhotoTests does the same on real photo crops.
 struct TeamStickyNameTests {
     private let middle = CGRect(x: 0.35, y: 0.35, width: 0.3, height: 0.3)
 
     private func look(_ r: Float, _ g: Float, _ b: Float) -> Look {
-        Look(values: (0 ..< Look.grid * Look.grid).flatMap { _ in [r, g, b] })
+        Look(values: (0 ..< 16).flatMap { _ in [r, g, b] })
     }
     private var toilet: Look { look(0.92, 0.92, 0.90) }      // white porcelain
     private var hairbrush: Look { look(0.15, 0.12, 0.14) }   // black bristles
@@ -90,7 +90,7 @@ struct TeamStickyNameTests {
         #expect(t.visible().first?.name == "toilet")
 
         t.sceneChanged()
-        t.update(with: [middle], looks: [nil])     // nothing to check it against: asked again
+        for _ in 0 ..< 4 { t.update(with: [middle], looks: [nil]) }   // nothing to check it against: asked again
         #expect(t.tracks.first?.name == nil && t.tracks.first?.asked == false)
     }
 
@@ -101,7 +101,7 @@ struct TeamStickyNameTests {
         t.update(with: [middle.offsetBy(dx: 0.02, dy: 0)])
         #expect(t.tracks[0].name == "toilet")      // small move: same thing
         // The smoothed box creeps far from where it was named.
-        for i in 1 ... 12 { t.update(with: [middle.offsetBy(dx: 0.02 * Double(i) + 0.02, dy: 0)]) }
+        for i in 1 ... 20 { t.update(with: [middle.offsetBy(dx: 0.02 * Double(i) + 0.02, dy: 0)]) }
         #expect(t.tracks[0].name == nil)
     }
 
@@ -118,26 +118,60 @@ struct TeamStickyNameTests {
         #expect(!shampoo.matches(toilet))
         #expect(toilet.matches(look(0.88, 0.90, 0.86)))
         #expect(Look.distance(toilet, toilet) == 0)
-        #expect(Look.distance(Look(values: []), toilet) == 1)
+        #expect(Look.distance(Look(values: []), toilet).isInfinite)
     }
 
-    @Test func aThumbReadsEachBoxsOwnColours() {
-        // 8 x 8: left half red, right half blue, top row first.
-        let w = 8, h = 8
-        var px = [UInt8](repeating: 0, count: w * h * 4)
-        for y in 0 ..< h { for x in 0 ..< w {
-            let i = (y * w + x) * 4
-            if x < 4 { px[i] = 255 } else { px[i + 2] = 255 }
-            px[i + 3] = 255
-        } }
-        let thumb = Thumb(width: w, height: h, rgba: px)
-        let left = try! #require(thumb.look(CGRect(x: 0, y: 0, width: 0.5, height: 1)))
-        let right = try! #require(thumb.look(CGRect(x: 0.5, y: 0, width: 0.5, height: 1)))
-        #expect(left.values[0] == 1 && left.values[2] == 0)
-        #expect(right.values[0] == 0 && right.values[2] == 1)
-        #expect(!left.matches(right))
-        #expect(thumb.look(CGRect(x: 0, y: 0, width: 0.1, height: 0.1)) == nil)   // under a pixel a cell
-        #expect(thumb.sceneLook?.values.count == 8 * 8 * 3)
+    @Test func aSlowPanStopsAnAnswerBeingReusedForATwinAcrossTheRoom() {
+        // Two ceiling panels that look the same: the phone turned 30 degrees, so the second is asked about.
+        var t = UnknownTracker()
+        let h0 = Heading(x: 0, y: 0, z: 0, w: 1)
+        let h30 = Heading(x: 0, y: sin(0.26), z: 0, w: cos(0.26))
+        let panel = look(0.80, 0.80, 0.78)
+        for _ in 0 ..< 3 { t.update(with: [middle], looks: [panel], heading: h0) }
+        t.markAsked(t.tracks[0].id, heading: h0)
+        #expect(t.land("ceiling panel", for: t.tracks[0].id, heading: h0) == .landed)
+        for _ in 0 ..< 5 { t.update(with: [], heading: h0) }
+        for _ in 0 ..< 3 { t.update(with: [middle], looks: [panel], heading: h30) }
+        #expect(t.tracks.first?.asked == false)
+        #expect(Heading.angle(h0, h30) > 0.5)
+    }
+
+    @Test func aNameWithNoLookIsDroppedAfterTheRoomTurnsAround() {
+        var t = UnknownTracker()
+        let h0 = Heading(x: 0, y: 0, z: 0, w: 1)
+        let h20 = Heading(x: 0, y: sin(0.18), z: 0, w: cos(0.18))   // about 20 degrees
+        for _ in 0 ..< 3 { t.update(with: [middle], heading: h0) }
+        t.setName("toilet", for: t.tracks[0].id)
+        t.update(with: [middle], heading: h0)
+        #expect(t.visible().first?.name == "toilet")
+        t.update(with: [middle], heading: h20)
+        #expect(t.visible().first?.name == nil)   // held back until a look checks it
+        for _ in 0 ..< 3 { t.update(with: [middle], heading: h20) }
+        #expect(t.tracks[0].name == nil && !t.tracks[0].asked)
+    }
+
+    @Test func anAnswerForAThingThatMissedACheckOrWasTurnedAwayFromIsNotUsed() {
+        var t = UnknownTracker()
+        for _ in 0 ..< 3 { t.update(with: [middle], looks: [toilet]) }
+        let id = t.tracks[0].id
+        t.markAsked(id, look: toilet)
+        t.update(with: [])                              // missed while the describer thought
+        t.update(with: [middle], looks: [nil])
+        #expect(t.land("toilet", for: id) == .thingChanged)
+
+        var u = UnknownTracker()
+        let h0 = Heading(x: 0, y: 0, z: 0, w: 1), h40 = Heading(x: 0, y: sin(0.35), z: 0, w: cos(0.35))
+        for _ in 0 ..< 3 { u.update(with: [middle], looks: [toilet], heading: h0) }
+        u.markAsked(u.tracks[0].id, look: toilet, heading: h0)
+        #expect(u.land("toilet", for: u.tracks[0].id, heading: h40) == .thingChanged)
+    }
+
+    @Test func onlyBoxesOnAnAnswerOrAQuestionWantALook() {
+        var t = named("toilet", toilet)
+        let far = CGRect(x: 0.0, y: 0.0, width: 0.15, height: 0.15)
+        #expect(t.wantsLook([middle, far]) == [true, false])
+        for _ in 0 ..< 5 { t.update(with: []) }       // left: its place still wants a look (it may come back)
+        #expect(t.wantsLook([middle, far]) == [true, false])
     }
 
     @Test func aNewViewLetsTheNextQuestionGoAtOnce() {

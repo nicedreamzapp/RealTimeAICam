@@ -160,7 +160,7 @@ struct UnknownTrackerTests {
 
     /// A look of one flat colour (0...1 per channel).
     private func look(_ r: Float, _ g: Float, _ b: Float) -> Look {
-        Look(values: (0 ..< Look.grid * Look.grid).flatMap { _ in [r, g, b] })
+        Look(values: (0 ..< 16).flatMap { _ in [r, g, b] })
     }
     private var cabinet: Look { look(0.55, 0.40, 0.25) }
 

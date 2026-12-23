@@ -8,7 +8,7 @@ import Testing
 struct TeamPaceTests {
     @Test func qualityAsksAgainAlmostAtOnceWhenCool() {
         #expect(TeamPace.minGap(level: .quality, outlining: true, thermal: .nominal) == 0.1)
-        #expect(TeamPace.minGap(level: .quality, outlining: true, thermal: .fair) == 0.1)
+        #expect(TeamPace.minGap(level: .quality, outlining: true, thermal: .fair) == 0.6)   // backs off at the first warmth
         #expect(TeamPace.minGap(level: .quality, outlining: true, thermal: .serious) == 0.6)
         // While the outliner loads or downloads (saliency), and at FAST and BASIC: the old 1.5 s.
         #expect(TeamPace.minGap(level: .quality, outlining: false, thermal: .nominal) == 1.5)
@@ -21,37 +21,28 @@ struct TeamPaceTests {
         // iPhone 18: the outliner about 110 ms a frame, at most half the time: a check every 0.22 s.
         #expect(abs(TeamPace.checkInterval(level: .quality, outlinerSeconds: 0.11, thermal: .nominal) - 0.22) < 1e-9)
         // Warm: back to three a second and a third of the time.
+        #expect(abs(TeamPace.checkInterval(level: .quality, outlinerSeconds: 0.11, thermal: .fair) - 1.0 / 3) < 1e-9)
         #expect(abs(TeamPace.checkInterval(level: .quality, outlinerSeconds: 0.11, thermal: .serious) - 1.0 / 3) < 1e-9)
         #expect(abs(TeamPace.checkInterval(level: .quality, outlinerSeconds: 0.2, thermal: .serious) - 0.6) < 1e-9)
         #expect(abs(TeamPace.checkInterval(level: .fast, outlinerSeconds: nil, thermal: .nominal) - 1.0 / 3) < 1e-9)
     }
 
-    @Test func aNewThingInTheMiddleCountsOnItsFirstCheckWhenThePhoneIsSteady() {
+    @Test func qualityNeedsTwoChecksAndNeverOne() {
         #expect(TeamPace.stableHits(level: .quality) == 2)
         #expect(TeamPace.stableHits(level: .fast) == 3)
-        #expect(TeamPace.centreStableHits(level: .quality, steady: true) == 1)
-        #expect(TeamPace.centreStableHits(level: .quality, steady: false) == nil)
-        #expect(TeamPace.centreStableHits(level: .fast, steady: true) == nil)
-        #expect(TeamPace.steady(rotationRate: 0.1))
-        #expect(!TeamPace.steady(rotationRate: 0.8))
-        #expect(!TeamPace.steady(rotationRate: nil))
-
+        #expect(TeamPace.stableHits(level: .basic) == 3)
         var t = UnknownTracker()
-        t.stableHits = 2
-        t.centreStableHits = 1
+        t.stableHits = TeamPace.stableHits(level: .quality)
         let middle = CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2)
-        let corner = CGRect(x: 0.0, y: 0.0, width: 0.2, height: 0.2)
-        t.update(with: [middle, corner])
-        #expect(t.isStable(t.tracks[0]))     // asked on the first check
-        #expect(!t.isStable(t.tracks[1]))
-        t.update(with: [middle, corner])
-        #expect(t.isStable(t.tracks[1]))     // two checks elsewhere
+        t.update(with: [middle])
+        #expect(!t.isStable(t.tracks[0]))   // a one-check blip in the middle is not asked about
+        t.update(with: [middle])
+        #expect(t.isStable(t.tracks[0]))
     }
 
     @Test func fastStillNeedsThreeChecks() {
         var t = UnknownTracker()
         t.stableHits = TeamPace.stableHits(level: .fast)
-        t.centreStableHits = TeamPace.centreStableHits(level: .fast, steady: true)
         let middle = CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2)
         t.update(with: [middle]); t.update(with: [middle])
         #expect(!t.isStable(t.tracks[0]))

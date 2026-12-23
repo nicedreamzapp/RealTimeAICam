@@ -64,10 +64,6 @@ final class SpotterTeam: @unchecked Sendable {
     static let maxOutlineFailures = 3
     private var level: PhoneLevel = .basic
     private var generation = 0
-    /// The whole frame's look on the last check, to notice the phone turning to a new view.
-    private var lastSceneLook: Look?
-    /// Whole-frame look difference over which the view counts as new (a pan or turn, not a hand in front).
-    static let sceneChange: Float = 0.18
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let store: TeachingExamples
 
@@ -143,9 +139,8 @@ final class SpotterTeam: @unchecked Sendable {
         let release = !want && outliner != nil
         if release { outliner = nil; outlinerSeconds = nil }
         applyAskPace()
-        let gyro = level == .quality && running
         lock.unlock()
-        setGyro(gyro)
+        setMotion(running)
         if release { TeamLog.log(["event": "outliner_release", "level": level.rawValue]) }
         if load { loadOutliner() }
     }
@@ -160,24 +155,27 @@ final class SpotterTeam: @unchecked Sendable {
         tracker.stableHits = TeamPace.stableHits(level: level)
     }
 
-    // MARK: - Held steady (gyro, QUALITY only)
+    // MARK: - Which way the phone points (all on the team's queue)
 
     private let motion = CMMotionManager()
-    private var gyroOn = false
+    private var motionOn = false
 
-    /// The gyro runs only while the team is at QUALITY (its pull mode: no callbacks, just the latest reading).
-    private func setGyro(_ on: Bool) {
-        DispatchQueue.main.async { [self] in
-            guard on != gyroOn, motion.isGyroAvailable else { return }
-            gyroOn = on
-            if on { motion.gyroUpdateInterval = 0.05; motion.startGyroUpdates() } else { motion.stopGyroUpdates() }
+    /// Device motion runs while the team runs (pull mode: no callbacks, just the latest reading). Started, stopped and
+    /// read only on the team's queue.
+    private func setMotion(_ on: Bool) {
+        queue.async { [self] in
+            guard on != motionOn, motion.isDeviceMotionAvailable else { return }
+            motionOn = on
+            if on { motion.deviceMotionUpdateInterval = 0.05; motion.startDeviceMotionUpdates() }
+            else { motion.stopDeviceMotionUpdates() }
         }
     }
 
-    /// How fast the phone is turning now (rad/s), or nil with no gyro reading.
-    private var rotationRate: Double? {
-        guard let r = motion.gyroData?.rotationRate else { return nil }
-        return (r.x * r.x + r.y * r.y + r.z * r.z).squareRoot()
+    /// Where the phone points and how fast it turns (rad/s) now; nil with no reading. Team queue only.
+    private func motionNow() -> (heading: Heading, rate: Double)? {
+        guard motionOn, let m = motion.deviceMotion else { return nil }
+        let q = m.attitude.quaternion, r = m.rotationRate
+        return (Heading(x: q.x, y: q.y, z: q.z, w: q.w), (r.x * r.x + r.y * r.y + r.z * r.z).squareRoot())
     }
 
     /// The outliner's time a frame in ms while it runs (for the live step down), else nil. Any thread.
@@ -202,7 +200,14 @@ final class SpotterTeam: @unchecked Sendable {
             outlinerLoading = false
             let keep = made != nil && outlinerWanted && running
             if keep { outliner = made; outlinerSeconds = nil; outlinerFrames = 0; outlineFailures = 0 }
-            if made == nil { outlinerFailed = true }   // the model would not load: saliency for the session
+            if made == nil {
+                // The model would not load: saliency for the session, and a downloaded copy is thrown away so the
+                // next QUALITY session fetches it again.
+                outlinerFailed = true
+                if OutlinerStore.modelURL() != nil, Bundle.main.url(forResource: Outliner.modelName, withExtension: "mlmodelc") == nil {
+                    OutlinerStore.deleteInstalled()
+                }
+            }
             applyAskPace()
             lock.unlock()
             TeamLog.log(["event": "outliner_load", "ok": made != nil, "kept": keep,
@@ -215,7 +220,6 @@ final class SpotterTeam: @unchecked Sendable {
         lock.lock()
         generation += 1
         tracker.reset()
-        lastSceneLook = nil
         planner.reset()
         lock.unlock()
         DispatchQueue.main.async { [weak self] in self?.onUpdate?([]) }
@@ -223,7 +227,7 @@ final class SpotterTeam: @unchecked Sendable {
 
     func stop() {
         lock.lock(); running = false; outlinerWanted = false; outliner = nil; outlinerSeconds = nil; lock.unlock()
-        setGyro(false)
+        setMotion(false)
         reset()
         releaseDescriber()
     }
@@ -253,7 +257,7 @@ final class SpotterTeam: @unchecked Sendable {
         var outlined: (selected: [Outline], raw: Int, width: Int, height: Int)?
         var salient: [CGRect] = []
         if let outliner {
-            let img = oriented(pb, orientation)
+            let img = Self.oriented(pb, orientation)
             if let got = outliner.outline(img) {
                 outlined = (got.selected, got.raw, Int(img.extent.width), Int(img.extent.height))
                 lock.lock(); outlineFailures = 0; lock.unlock()
@@ -281,10 +285,6 @@ final class SpotterTeam: @unchecked Sendable {
         }
         let elapsed = Self.now() - started
         let saliencyMs = elapsed * 1000
-        // One small picture of the frame: how each box looks, so a name stays only with the thing it was given to
-        // (Matt 12/22: "it's still saying it's a toilet" while pointed at a hairbrush).
-        let thumb = thumbnail(pb, orientation: orientation)
-        let sceneLook = thumb?.sceneLook
 
         lock.lock()
         guard gen == generation else { lock.unlock(); return }
@@ -307,27 +307,43 @@ final class SpotterTeam: @unchecked Sendable {
             candidates = TeamGeometry.unknownCandidates(salient: salient, spotter: spotter)
             tracker.drop { TeamGeometry.isKnown($0, spotter: spotter) }
         }
-        // The phone turned to a new view: names that left are forgotten, names on screen are checked again, and the
-        // next question may go at once, about what is in front of it now.
-        let rotation = rotationRate
-        let steady = TeamPace.steady(rotationRate: rotation)
+        // Which boxes need a look (feature print): ones on a thing with an answer or a question out, or where an
+        // answer just left; at most a few, biggest and most central first.
+        let wants = tracker.wantsLook(candidates)
+        let lookAt = Set(candidates.indices.filter { wants[$0] }
+            .sorted { TeamGeometry.priority(candidates[$0]) > TeamGeometry.priority(candidates[$1]) }
+            .prefix(TeamPace.maxLooksPerCheck))
+        lock.unlock()
+
+        // Looks are taken off the lock: a few ms each. The crops come out of the same picture, turned the same way, as
+        // the describer's crop (Self.crop), so a look and a question always see the same thing.
+        let lookStarted = Self.now()
+        var looks = [Look?](repeating: nil, count: candidates.count)
+        let image = Self.oriented(pb, orientation)
+        for i in lookAt {
+            if let c = Self.crop(image, rect: candidates[i], context: ciContext, minSide: 24) { looks[i] = Look.of(c) }
+        }
+        let lookMs = (Self.now() - lookStarted) * 1000
+        let m = motionNow()
+
+        lock.lock()
+        guard gen == generation else { lock.unlock(); return }
         applyAskPace()   // the gap follows the phone's heat
-        tracker.centreStableHits = TeamPace.centreStableHits(level: level, steady: steady)
+        // A quick turn: names that left are forgotten, names on screen are checked again, and the next question may
+        // go at once, about what is in front of it now. A slow pan is caught per name (Heading, about 17 degrees).
         var moved = false
-        let turning = (rotation ?? 0) > TeamPace.turningRotation
-        if turning || (sceneLook != nil && lastSceneLook != nil && Look.distance(sceneLook!, lastSceneLook!) > Self.sceneChange) {
+        if let m, m.rate > TeamPace.turningRotation {
             moved = true
             tracker.sceneChanged()
             planner.sceneChanged(now: Self.now())
         }
-        lastSceneLook = sceneLook
-        tracker.update(with: candidates, looks: candidates.map { thumb?.look($0) })
+        tracker.update(with: candidates, looks: looks, now: Self.now(), heading: m?.heading)
         let forgotten = tracker.lastForgotten
         let tracks = tracker.tracks
         let stable = tracker.visible()
         let isStable = { [tracker] (t: UnknownTracker.Track) in tracker.isStable(t) }
         let ask = planner.next(now: Self.now(), tracks: tracks, isStable: isStable)
-        if let ask { planner.began(ask.id); tracker.markAsked(ask.id); usedDescriber = true }
+        if let ask { planner.began(ask.id); usedDescriber = true }
         lock.unlock()
 
         if let r = trimmed {
@@ -336,20 +352,24 @@ final class SpotterTeam: @unchecked Sendable {
                          "too_small": r.tooSmall, "known_to_601": r.knownTo601, "too_big": r.tooBig,
                          "for_describer": r.forDescriber.count,
                          "boxes": r.forDescriber.prefix(12).map { TeamLog.box($0) }, "tracks": tracks.count,
-                         "stable": stable.count, "spotter": spotter.count, "moved": moved, "forgotten": forgotten])
+                         "stable": stable.count, "spotter": spotter.count, "moved": moved, "forgotten": forgotten,
+                         "looks": lookAt.count, "look_ms": Int(lookMs.rounded())])
         } else {
             TeamLog.log(["event": "check", "turned": turned, "salient": salient.count, "unknown": candidates.count, "tracks": tracks.count,
                          "stable": stable.count, "spotter": spotter.count, "ms": Int(saliencyMs.rounded()),
-                         "moved": moved, "forgotten": forgotten])
+                         "moved": moved, "forgotten": forgotten, "looks": lookAt.count, "look_ms": Int(lookMs.rounded())])
         }
         publish(stable, generation: gen)
 
         if let ask {
             // The crop is copied out of the camera's buffer now; the buffer goes back to the camera at once.
-            guard let crop = cropImage(pb, orientation: orientation, rect: TeamGeometry.cropRect(ask.rect)) else {
-                lock.lock(); planner.finished(now: Self.now(), seconds: 0, hot: false); lock.unlock()
+            guard let crop = Self.crop(image, rect: TeamGeometry.cropRect(ask.rect), context: ciContext, minSide: 48) else {
+                lock.lock(); tracker.markAsked(ask.id); planner.finished(now: Self.now(), seconds: 0, hot: false); lock.unlock()
                 return
             }
+            // The answer is for what this crop shows: its look and where the phone pointed go with the question.
+            let askedLook = Look.of(crop)
+            lock.lock(); tracker.markAsked(ask.id, look: askedLook, heading: m?.heading); lock.unlock()
             let proof = TeamLog.proofWanted ? fullImage(pb, orientation: orientation) : nil
             askDescriber(about: ask, crop: crop, proofFrame: proof, spotter: spotter, generation: gen,
                          via: trimmed != nil ? "outline" : "saliency")
@@ -379,7 +399,8 @@ final class SpotterTeam: @unchecked Sendable {
                 }
                 planner.finished(now: Self.now(), seconds: reply.seconds, hot: hot)
                 let name = DescriberAnswer.name(from: reply.answer)
-                let landing = tracker.land(name, for: track.id)
+                let heading = motionNow()?.heading
+                let landing = tracker.land(name, for: track.id, heading: heading)
                 let stillThere = landing == .landed
                 let current = tracker.track(track.id)
                 let stable = tracker.visible()
@@ -419,37 +440,24 @@ final class SpotterTeam: @unchecked Sendable {
 
     // MARK: - Pictures
 
-    /// The frame, turned the way the 601 sees it, as a small RGBA picture about 96 px wide (Thumb).
-    private func thumbnail(_ pb: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> Thumb? {
-        let img = oriented(pb, orientation)
-        let e = img.extent
-        guard e.width > 0, e.height > 0 else { return nil }
-        let w = 96, h = max(8, Int((CGFloat(w) * e.height / e.width).rounded()))
-        let small = img.transformed(by: CGAffineTransform(scaleX: CGFloat(w) / e.width, y: CGFloat(h) / e.height))
-        var bytes = [UInt8](repeating: 0, count: w * h * 4)
-        // render(toBitmap:) writes the image's top row first, matching the top-left boxes.
-        ciContext.render(small, toBitmap: &bytes, rowBytes: w * 4, bounds: CGRect(x: 0, y: 0, width: w, height: h),
-                         format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
-        return Thumb(width: w, height: h, rgba: bytes)
-    }
-
-    private func oriented(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation) -> CIImage {
+    /// The frame turned the way the 601 sees it, origin at 0,0.
+    static func oriented(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation) -> CIImage {
         let img = CIImage(cvPixelBuffer: pb).oriented(o)
         return img.transformed(by: CGAffineTransform(translationX: -img.extent.minX, y: -img.extent.minY))
     }
 
-    /// `rect` is top-left normalised; Core Image's origin is the bottom left.
-    private func cropImage(_ pb: CVPixelBuffer, orientation: CGImagePropertyOrientation, rect: CGRect) -> CGImage? {
-        let img = oriented(pb, orientation)
-        let e = img.extent
+    /// `rect` (top-left normalised, the boxes' space) cut out of `image`; Core Image's origin is the bottom left.
+    /// Nil when the crop is under `minSide` pixels a side.
+    static func crop(_ image: CIImage, rect: CGRect, context: CIContext, minSide: CGFloat) -> CGImage? {
+        let e = image.extent
         let r = CGRect(x: rect.minX * e.width, y: (1 - rect.maxY) * e.height,
-                       width: rect.width * e.width, height: rect.height * e.height).integral
-        guard r.width >= 48, r.height >= 48 else { return nil }
-        return ciContext.createCGImage(img.cropped(to: r), from: r)
+                       width: rect.width * e.width, height: rect.height * e.height).integral.intersection(e)
+        guard !r.isNull, r.width >= minSide, r.height >= minSide else { return nil }
+        return context.createCGImage(image.cropped(to: r), from: r)
     }
 
     private func fullImage(_ pb: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> CGImage? {
-        let img = oriented(pb, orientation)
+        let img = Self.oriented(pb, orientation)
         let scale = min(1, 720 / max(img.extent.width, img.extent.height))
         let small = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         return ciContext.createCGImage(small, from: small.extent)
