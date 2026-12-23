@@ -15,7 +15,10 @@ report format, loop limits). These are the RT Cam additions (11/04).
   iOS and Android, since they mirror each other.
 - **Downloads only after a tap.** Language packs and models download only when the user picks them.
   No change may add MB to the app download. One exception, Matt 11/06: Live Cam's money reader models
-  (`ios/MoneyModels`, about 8 MB) are built into the app.
+  (`ios/MoneyModels`, about 8 MB) are built into the app. A second one, Matt 12/20 ("Download on fast phones
+  only") and 12/23 ("Yes, all of it"): Object Detection's outliner (YOLOE-26s, about 24 MB) downloads
+  automatically on Wi-Fi, never on cellular or Low Data Mode, only on phones fast enough for it (the self-test
+  picks QUALITY), from our own server with SHA-256 checks; it is never in the app download.
 - **Live Cam is experimental.** It stays labeled Experimental on screen and in the spoken label, reuses
   the picked model and never downloads one.
 - **Parity.** A fix on one platform names its mirror commit on the other, or says why it has none.

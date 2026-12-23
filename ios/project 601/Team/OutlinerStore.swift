@@ -34,6 +34,11 @@ enum OutlinerStore {
         isInstalled(root: root) ? installedURL(root: root).appendingPathComponent(modelFolderName, isDirectory: true) : nil
     }
 
+    /// Throws away the installed copy (it would not load), so the next QUALITY need fetches it again.
+    static func deleteInstalled(root: URL = root) {
+        try? FileManager.default.removeItem(at: installedURL(root: root))
+    }
+
     /// Throws away every other version (an older model left by an app update) and any half download of them.
     static func removeOtherVersions(root: URL = root) {
         let fm = FileManager.default
@@ -64,8 +69,9 @@ enum OutlinerFetchRules {
 /// Fetches the outliner once, in the background, never more than one at a time. Files already complete in the
 /// staging folder from a cut-off try are kept (a resume, file by file); a file of the wrong size is fetched again
 /// whole; every file must match its SHA-256 before the folder is moved into place in one step, and a file that fails
-/// its check is thrown away so the next try fetches it clean. Cellular is allowed, as for the describer models; Low
-/// Data Mode is respected, since nobody pressed a button for this one. Nothing about the person is sent.
+/// its check is thrown away so the next try fetches it clean. Wi-Fi only (Matt 12/23, "Yes, all of it"): never
+/// cellular, a personal hotspot or Low Data Mode, since nobody pressed a button for this one; it waits for Wi-Fi.
+/// Nothing about the person is sent.
 actor OutlinerDownloader {
     static let shared = OutlinerDownloader()
     /// Posted (on any thread) once the outliner is installed and can be loaded.
@@ -87,8 +93,10 @@ actor OutlinerDownloader {
             self.session = session
         } else {
             let config = URLSessionConfiguration.default
-            config.allowsCellularAccess = true
+            config.allowsCellularAccess = false
+            config.allowsExpensiveNetworkAccess = false
             config.allowsConstrainedNetworkAccess = false
+            config.waitsForConnectivity = true   // on cellular it waits for Wi-Fi instead of failing at once
             config.timeoutIntervalForRequest = 60
             config.timeoutIntervalForResource = 30 * 60
             self.session = URLSession(configuration: config)
@@ -120,12 +128,17 @@ actor OutlinerDownloader {
             NotificationCenter.default.post(name: Self.readyNotification, object: nil)
         case .failed(let why):
             failures += 1
-            retryAfter = now.addingTimeInterval(OutlinerFetchRules.retryDelay(afterFailures: failures))
+            // The pause counts from when the try failed, not from when it started.
+            let failedAt = now.addingTimeInterval(Date().timeIntervalSince(started))
+            retryAfter = failedAt.addingTimeInterval(OutlinerFetchRules.retryDelay(afterFailures: failures))
             TeamLog.log(["event": "outliner_download", "state": "failed", "why": why, "failures": failures,
                          "retry_s": OutlinerFetchRules.retryDelay(afterFailures: failures)])
         }
         return outcome
     }
+
+    /// The session's settings (tests check it is Wi-Fi only).
+    var sessionConfiguration: URLSessionConfiguration { session.configuration }
 
     /// Failures in a row so far and when the next try may start (for tests and the log).
     var pause: (failures: Int, retryAfter: Date?) { (failures, retryAfter) }
@@ -142,11 +155,13 @@ actor OutlinerDownloader {
             guard !manifest.files.isEmpty, manifest.files.allSatisfy({ ($0.sha256 ?? "").count == 64 && Self.isSafe($0.name) })
             else { throw Failure("bad manifest") }
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            Self.excludeFromBackup(root)   // the half download and the model never go into iCloud backups
             for file in manifest.files {
                 let dest = staging.appendingPathComponent(file.name)
                 if VisionModelStore.fileSize(at: dest) == file.size { continue }   // kept from a cut-off try
                 try? fm.removeItem(at: dest)
                 let temp = try await download(base.appendingPathComponent(file.name))
+                defer { try? fm.removeItem(at: temp) }   // gone whether or not the move worked
                 try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try fm.moveItem(at: temp, to: dest)
             }
@@ -165,16 +180,20 @@ actor OutlinerDownloader {
             try manifestData.write(to: staging.appendingPathComponent(VisionModelStore.manifestName), options: .atomic)
             if fm.fileExists(atPath: final.path) { try fm.removeItem(at: final) }
             try fm.moveItem(at: staging, to: final)
-            var keepOut = final
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true   // fetched again on a restored phone if it needs it
-            try? keepOut.setResourceValues(values)
+            Self.excludeFromBackup(final)   // fetched again on a restored phone if it needs it
             return OutlinerStore.isInstalled(root: root) ? .installed : .failed("not complete after install")
         } catch let f as Failure {
             return .failed(f.why)
         } catch {
             return .failed(error.localizedDescription)
         }
+    }
+
+    static func excludeFromBackup(_ url: URL) {
+        var u = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? u.setResourceValues(values)
     }
 
     /// A manifest name stays inside the folder: relative, no "..", no empty parts.
@@ -194,9 +213,9 @@ actor OutlinerDownloader {
     /// Downloads to a temporary file of our own (the session's is deleted when the call returns).
     private func download(_ url: URL) async throws -> URL {
         let (temp, response) = try await session.download(from: url)
-        try Self.checkStatus(response, url)
         let mine = FileManager.default.temporaryDirectory.appendingPathComponent("outliner-" + UUID().uuidString)
         try FileManager.default.moveItem(at: temp, to: mine)
+        do { try Self.checkStatus(response, url) } catch { try? FileManager.default.removeItem(at: mine); throw error }
         return mine
     }
 

@@ -177,14 +177,16 @@ struct OutlinerDownloadTests {
         #expect(FileManager.default.fileExists(atPath: staging.appendingPathComponent(Self.milName).path))
         let pause = await d.pause
         #expect(pause.failures == 1)
-        #expect(pause.retryAfter == t0.addingTimeInterval(30))
+        // 30 s from when the try failed (a moment after it started).
+        let after = try #require(pause.retryAfter).timeIntervalSince(t0)
+        #expect(after >= 30 && after < 35)
         // Within the pause: nothing is asked for.
         let asked = FakeModelServer.asked(host).count
         #expect(await d.fetchIfWanted(level: .quality, outlinerOff: false, now: t0.addingTimeInterval(10)) == nil)
         #expect(FakeModelServer.asked(host).count == asked)
         // After it, with the server fixed: only the missing file is fetched again, and it installs.
         serve()
-        let next = await d.fetchIfWanted(level: .quality, outlinerOff: false, now: t0.addingTimeInterval(31))
+        let next = await d.fetchIfWanted(level: .quality, outlinerOff: false, now: t0.addingTimeInterval(36))
         #expect(next == .installed)
         let retried = Array(FakeModelServer.asked(host).dropFirst(asked))
         #expect(retried == ["manifest.json", Self.weightsName])
@@ -226,6 +228,20 @@ struct OutlinerDownloadTests {
         try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
         #expect(await downloader().fetchIfWanted(level: .quality, outlinerOff: false) == .installed)
         #expect(!FileManager.default.fileExists(atPath: old.path))
+    }
+
+    @Test func theRealDownloadIsWiFiOnly() async {
+        let config = await OutlinerDownloader.shared.sessionConfiguration
+        #expect(!config.allowsCellularAccess)
+        #expect(!config.allowsExpensiveNetworkAccess)
+        #expect(!config.allowsConstrainedNetworkAccess)
+    }
+
+    @Test func aModelThatWontLoadIsThrownAwayToBeFetchedAgain() async {
+        serve()
+        #expect(await downloader().fetchIfWanted(level: .quality, outlinerOff: false) == .installed)
+        OutlinerStore.deleteInstalled(root: root)
+        #expect(!OutlinerStore.isInstalled(root: root))
     }
 
     @Test func theAppPointsAtOurOwnServer() {
