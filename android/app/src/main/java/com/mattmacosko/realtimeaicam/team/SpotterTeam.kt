@@ -87,6 +87,9 @@ class SpotterTeam(
     /** The whole frame's look at the last check (team thread only), to notice the phone moving. */
     private var lastSceneLook: Look? = null
     private val gyro = GyroWatch(appContext)
+    /** The same-thing check (LookEmbedder), loaded on the team's thread the first time; the colour grid stands in if it won't load. */
+    private var embedder: LookEmbedder? = null
+    private var embedderTried = false
 
     // ---- Inputs ----
 
@@ -169,7 +172,7 @@ class SpotterTeam(
         planner.newestNearMiddleFirst = level == PhoneLevel.QUALITY
         planner.minGap = TeamPace.minGap(level, outlining, thermal())
         tracker.stableHits = TeamPace.stableHits(level)
-        gyro.setOn(level == PhoneLevel.QUALITY && running)
+        gyro.setOn(level != PhoneLevel.BASIC && running)   // quick turns and slow pans at every team level
     }
 
     /** The outliner's time a frame in ms while it runs (for the live step down), else null. Any thread. */
@@ -215,6 +218,7 @@ class SpotterTeam(
 
     fun stop() {
         gyro.setOn(false)
+        executor.execute { embedder?.close(); embedder = null }
         val old: Outliner?
         synchronized(lock) {
             running = false; outlinerWanted = false
@@ -239,7 +243,7 @@ class SpotterTeam(
 
     private fun check(frame: Bitmap, rotationDegrees: Int, mirror: Boolean, weak: List<Box>, gen: Int, outliner: Outliner?) {
         val started = now()
-        val upright = upright(frame, rotationDegrees, mirror)
+        val upright = FrameGeometry.upright(frame, rotationDegrees, mirror)
         var outlined: Triple<List<Outline>, Int, Pair<Int, Int>>? = null
         if (outliner != null) {
             val got = outliner.outline(upright)
@@ -270,6 +274,9 @@ class SpotterTeam(
         val thumb = thumbnail(upright)
         val sceneLook = thumb?.sceneLook
         val rotation = gyro.rotationRate
+        val turn = gyro.turn
+        if (!embedderTried) { embedderTried = true; embedder = LookEmbedder.load(appContext) }
+        val em = embedder
 
         val spotter: List<Box>
         val candidates: List<Box>
@@ -296,7 +303,6 @@ class SpotterTeam(
                 candidates = TeamGeometry.unknownCandidates(weak, spotter)
             }
             applyAskPace()   // the gap follows the phone's heat
-            tracker.centreStableHits = TeamPace.centreStableHits(level, TeamPace.steady(rotation))
             // The phone turned to a new view: names that left are forgotten, names on screen are checked again, and
             // the next question may go at once, about what is in front of it now.
             val last = lastSceneLook
@@ -306,12 +312,13 @@ class SpotterTeam(
             lastSceneLook = sceneLook
             // An unknown the 601 now sits on is the 601's: forget it.
             tracker.drop { TeamGeometry.isKnown(it, spotter) }
-            tracker.update(candidates, candidates.map { thumb?.look(it) }, now())
+            // Each box's look: the embedding (LookEmbedder) when it loaded, else the colour grid.
+            tracker.update(candidates, candidates.map { b -> if (em != null) em.look(upright, b) else thumb?.look(b) }, now(), turn)
             forgotten = tracker.lastForgotten
             tracks = tracker.tracks
             stable = tracker.visible()
             ask = planner.next(now(), tracks) { tracker.isStable(it) }
-            if (ask != null) { planner.began(ask.id); tracker.markAsked(ask.id); usedDescriber = true }
+            if (ask != null) { planner.began(ask.id); tracker.markAsked(ask.id, sceneLook, turn); usedDescriber = true }
         }
 
         val ms = Math.round(elapsed * 1000)
@@ -380,7 +387,7 @@ class SpotterTeam(
             }
             planner.finished(now(), reply.seconds, hot)
             name = DescriberAnswer.name(reply.answer)
-            landing = tracker.land(name, track.id)
+            landing = tracker.land(name, track.id, lastSceneLook, gyro.turn)
             stable = tracker.visible()
         }
         TeamLog.log("event" to "answer", "via" to via, "track" to track.id, "raw" to reply!!.answer, "name" to name,
@@ -402,15 +409,6 @@ class SpotterTeam(
     }
 
     // ---- Pictures ----
-
-    /** The camera's frame turned upright and mirrored the way the 601's letterbox does it. */
-    private fun upright(src: Bitmap, rotationDegrees: Int, mirror: Boolean): Bitmap {
-        if (rotationDegrees % 360 == 0 && !mirror) return src
-        val m = Matrix()
-        m.postRotate(rotationDegrees.toFloat())
-        if (mirror) m.postScale(-1f, 1f)
-        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
-    }
 
     /** The frame, upright the way the 601 sees it, as a small picture about 96 px wide (Thumb). */
     private fun thumbnail(img: Bitmap): Thumb? {

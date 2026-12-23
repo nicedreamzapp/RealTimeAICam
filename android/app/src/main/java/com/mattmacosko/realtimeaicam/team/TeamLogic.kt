@@ -104,20 +104,34 @@ object TeamGeometry {
  * A name is kept or reused only while the thing under the box still looks like the thing that was named.
  * Same as the iPhone's Look (231f908), same numbers.
  */
-class Look(val values: FloatArray) {
-    fun matches(other: Look): Boolean = distance(this, other) <= SAME_THING
+class Look(val values: FloatArray, val embedded: Boolean = false) {
+    fun matches(other: Look): Boolean = distance(this, other) <= if (embedded) SAME_EMBEDDING else SAME_THING
 
-    override fun equals(other: Any?) = other is Look && other.values.contentEquals(values)
-    override fun hashCode() = values.contentHashCode()
+    override fun equals(other: Any?) = other is Look && other.embedded == embedded && other.values.contentEquals(values)
+    override fun hashCode() = values.contentHashCode() * 31 + embedded.hashCode()
 
     companion object {
         /** Cells across and down. */
         const val GRID = 4
-        /** Mean difference (0..1 per colour channel) at or under which two looks are the same thing. */
+        /** Colour looks: mean difference (0..1 per channel) at or under which two looks are the same thing. */
         const val SAME_THING = 0.12f
+        /**
+         * Embedded looks (12/23 review: a colour grid can't tell a white printer from a white nightstand, and an
+         * exposure change flips it): cosine distance at or under which two crops are the same thing. Picked from
+         * 220 real outline crops of the 12/19 photo set: 88% of the same thing under exposure, contrast, white
+         * balance, 8% box shifts and low resolution stays under it (the rest are asked again, never misnamed);
+         * 0.9% of different things with the same colours fall under it (the colour grid calls all 1,001 the same).
+         */
+        const val SAME_EMBEDDING = 0.20f
 
+        /** Colour looks: mean absolute difference. Embedded looks (unit vectors): 1 - cosine. Mixed kinds: 1. */
         fun distance(a: Look, b: Look): Float {
-            if (a.values.size != b.values.size || a.values.isEmpty()) return 1f
+            if (a.values.size != b.values.size || a.values.isEmpty() || a.embedded != b.embedded) return 1f
+            if (a.embedded) {
+                var dot = 0f
+                for (i in a.values.indices) dot += a.values[i] * b.values[i]
+                return 1f - dot
+            }
             var sum = 0f
             for (i in a.values.indices) sum += kotlin.math.abs(a.values[i] - b.values[i])
             return sum / a.values.size
@@ -187,6 +201,14 @@ class UnknownTracker {
         var needsRecheck: Boolean = false,
         /** The check it first appeared on (QUALITY asks the newest thing in the middle first). */
         var born: Int = 0,
+        /** The phone's turn so far (gyro, radians) when the name was given or last checked; a slow pan past
+         *  TeamPace.SLOW_PAN since then sends it to be checked again. */
+        var namedTurn: Double? = null,
+        /** The phone's turn and the whole frame's look when the describer was asked (a late answer is checked
+         *  against them), and whether the box was missed by a check since. */
+        var askedTurn: Double? = null,
+        var askedScene: Look? = null,
+        var missedSinceAsked: Boolean = false,
     )
 
     /** What became of an answer when it came back. */
@@ -194,9 +216,7 @@ class UnknownTracker {
 
     var matchIoU = 0.3
     /** Seen on this many checks in a row before it is a real thing (not a flicker). */
-    var stableHits = 3
-    /** QUALITY with the phone held steady: a thing near the middle is real after this many checks. */
-    var centreStableHits: Int? = null
+    var stableHits = 2
     /** Dropped after this many checks in a row without it. */
     var maxMisses = 3
     var smoothing = 0.5
@@ -207,7 +227,7 @@ class UnknownTracker {
     /** A copy of the tracks now. */
     val tracks: List<Track> get() = list.map { it.copy() }
 
-    private data class Recent(val rect: Box, val name: String?, val look: Look, val time: Double)
+    private data class Recent(val rect: Box, val name: String?, val look: Look, val time: Double, val turn: Double?)
     private val recent = ArrayList<Recent>()
     val recentCount: Int get() = recent.size
     /** Names taken off boxes on the last update because the thing under them changed (for the team log). */
@@ -222,23 +242,32 @@ class UnknownTracker {
         list.firstOrNull { it.answered && !it.needsRecheck && samePlace(it.rect, b) && (it.look?.matches(look) ?: false) }
             ?.let { return Triple(true, it.name, it.look) }
         recent.lastOrNull { samePlace(it.rect, b) && it.look.matches(look) }?.let { return Triple(true, it.name, it.look) }
+        // (Answers that left more than a slow pan ago were already dropped from `recent` in update.)
         return Triple(false, null, null)
     }
 
     private fun forget(t: Track) {
         t.asked = false; t.answered = false; t.name = null; t.look = null; t.namedRect = null
         t.askedLook = null; t.askedRect = null; t.needsRecheck = false
+        t.namedTurn = null; t.askedTurn = null; t.askedScene = null; t.missedSinceAsked = false
         lastForgotten += 1
     }
 
     /**
      * One check's unknown boxes and, in the same order, how each looks (null when it could not be read). [now] is
-     * the check's time in seconds (by default, a third of a second a check). Returns the tracks after the update.
+     * the check's real time in seconds (the team passes its clock; tests without one get a third of a second a
+     * check). [turn] is how far the phone has turned in all since the camera opened (gyro, radians), null without a
+     * gyro. Returns the tracks after the update.
      */
-    fun update(boxes: List<Box>, looks: List<Look?> = emptyList(), now: Double? = null): List<Track> {
+    fun update(boxes: List<Box>, looks: List<Look?> = emptyList(), now: Double? = null, turn: Double? = null): List<Track> {
         checkCount += 1
         lastForgotten = 0
         val time = now ?: (checkCount / 3.0)
+        // A slow pan (no single quick turn, no big frame change) past SLOW_PAN since a name was given: check it again.
+        if (turn != null) for (t in list) {
+            val at = t.namedTurn
+            if (t.answered && at != null && turn - at > TeamPace.SLOW_PAN) t.needsRecheck = true
+        }
         val unmatched = boxes.mapIndexed { i, b -> b to looks.getOrNull(i) }.toMutableList()
         for (t in list) {
             var bestIndex = -1
@@ -254,25 +283,30 @@ class UnknownTracker {
                 t.hits += 1
                 t.misses = 0
                 t.lastLook = look
-                if (t.hits >= hitsNeeded(t.rect)) t.confirmed = true
-                if (t.answered) recheck(t, b, look)
+                if (t.hits >= stableHits) t.confirmed = true
+                if (t.answered) {
+                    val wasChecking = t.needsRecheck
+                    recheck(t, b, look)
+                    if (wasChecking && t.answered) t.namedTurn = turn   // checked and kept: the pan counts from here
+                }
             } else {
                 t.misses += 1
                 t.hits = 0
+                if (t.asked && !t.answered) t.missedSinceAsked = true
             }
         }
         for (t in list) {
             val look = t.look
-            if (t.misses > maxMisses && t.answered && !t.needsRecheck && look != null) recent.add(Recent(t.rect, t.name, look, time))
+            if (t.misses > maxMisses && t.answered && !t.needsRecheck && look != null) recent.add(Recent(t.rect, t.name, look, time, t.namedTurn ?: turn))
         }
-        recent.removeAll { time - it.time > rememberSeconds }
+        recent.removeAll { time - it.time > rememberSeconds || (turn != null && it.turn != null && turn - it.turn > TeamPace.SLOW_PAN) }
         list.removeAll { it.misses > maxMisses }
         for ((b, look) in unmatched) {
-            val t = Track(id = nextId.getAndDecrement(), rect = b, hits = 1, misses = 0, confirmed = hitsNeeded(b) <= 1)
+            val t = Track(id = nextId.getAndDecrement(), rect = b, hits = 1, misses = 0, confirmed = stableHits <= 1)
             t.lastLook = look
             t.born = checkCount
             val (found, name, knownLook) = knownAnswer(b, look)
-            if (found) { t.asked = true; t.answered = true; t.name = name; t.look = knownLook; t.namedRect = b }
+            if (found) { t.asked = true; t.answered = true; t.name = name; t.look = knownLook; t.namedRect = b; t.namedTurn = turn }
             list.add(t)
         }
         return tracks
@@ -301,31 +335,39 @@ class UnknownTracker {
     fun drop(known: (Box) -> Boolean) { list.removeAll { known(it.rect) } }
 
     /** A real thing, not a flicker. */
-    fun isStable(t: Track): Boolean = t.confirmed || t.hits >= hitsNeeded(t.rect)
-
-    fun hitsNeeded(rect: Box): Int {
-        val quick = centreStableHits
-        if (quick != null && TeamPace.nearMiddle(rect)) return min(quick, stableHits)
-        return stableHits
-    }
+    fun isStable(t: Track): Boolean = t.confirmed || t.hits >= stableHits
 
     /** What is drawn and spoken: stable things, except unsure ones and names waiting to be checked after a new view. */
     fun visible(): List<Track> = list.filter { isStable(it) && !(it.answered && it.name == null) }.map { t ->
         if (t.needsRecheck) t.copy(name = null) else t.copy()
     }
 
-    /** The describer is asked about this track now: what the box shows now is what the answer will be for. */
-    fun markAsked(id: Long) {
+    /**
+     * The describer is asked about this track now: what the box shows now is what the answer will be for. [scene]
+     * and [turn] are the whole frame's look and the phone's turn now, so a late answer can tell the view drifted.
+     */
+    fun markAsked(id: Long, scene: Look? = null, turn: Double? = null) {
         val t = list.firstOrNull { it.id == id } ?: return
         t.asked = true
         t.askedLook = t.lastLook
         t.askedRect = t.rect
+        t.askedScene = scene
+        t.askedTurn = turn
+        t.missedSinceAsked = false
     }
 
-    /** The describer's answer lands on its track, if the track is still there and still shows what was asked about. */
-    fun land(name: String?, id: Long): Landing {
+    /**
+     * The describer's answer lands on its track, if the track is still there and still shows what was asked about.
+     * Not used (asked again) when the box was missed by a check since the crop was sent, the view drifted since
+     * (whole-frame look past TeamPace.DRIFT or a turn past SLOW_PAN), or the thing in the box looks different now.
+     */
+    fun land(name: String?, id: Long, scene: Look? = null, turn: Double? = null): Landing {
         val t = list.firstOrNull { it.id == id } ?: return Landing.GONE
         val asked = t.askedLook; val now = t.lastLook
+        val askedScene = t.askedScene; val askedTurn = t.askedTurn
+        val drifted = (askedScene != null && scene != null && Look.distance(askedScene, scene) > TeamPace.DRIFT) ||
+            (askedTurn != null && turn != null && turn - askedTurn > TeamPace.SLOW_PAN)
+        if (t.missedSinceAsked || drifted) { forget(t); return Landing.THING_CHANGED }
         if (asked != null && now != null && !asked.matches(now)) { forget(t); return Landing.THING_CHANGED }
         if (asked == null && t.needsRecheck) { forget(t); return Landing.THING_CHANGED }
         t.asked = true
@@ -333,6 +375,7 @@ class UnknownTracker {
         t.name = name
         t.look = t.askedLook ?: t.lastLook
         t.namedRect = t.askedRect ?: t.rect
+        t.namedTurn = t.askedTurn ?: turn
         t.needsRecheck = false
         return Landing.LANDED
     }
@@ -371,24 +414,30 @@ object TeamPace {
     const val CHECKS_PER_SECOND = 3.0
     const val QUALITY_OUTLINER_DUTY = 2.0
     const val OUTLINER_DUTY = 3.0
-    /** Gyro under this (rad/s): the phone is held steady. */
-    const val STEADY_ROTATION = 0.35
+    /**
+     * A slow pan: the phone turned this far in all (radians, about 17 degrees) since a name was given, though no
+     * single moment was a quick turn and the frame never changed 0.18 at once. The name is checked again (12/23 review).
+     */
+    const val SLOW_PAN = 0.30
+    /** A late answer is not used when the whole frame's look moved this much since its crop was sent. */
+    const val DRIFT = 0.10f
     /** Gyro over this (rad/s): a quick turn, counted as a new view for the name check. */
     const val TURNING_ROTATION = 1.2
     /** Near the middle: the box centre within this of the frame's middle on both axes. */
     const val MIDDLE = 0.2
 
-    fun isCool(t: Thermal) = t == Thermal.NOMINAL || t == Thermal.FAIR
+    /** Cool = Android thermal status NONE only (12/23 review); LIGHT already counts as warm. */
+    fun isCool(t: Thermal) = t == Thermal.NOMINAL
     fun nearMiddle(r: Box) = kotlin.math.abs(r.midX - 0.5) <= MIDDLE && kotlin.math.abs(r.midY - 0.5) <= MIDDLE
-    fun steady(rotationRate: Double?) = rotationRate?.let { it < STEADY_ROTATION } ?: false
 
     fun minGap(level: PhoneLevel, outlining: Boolean, thermal: Thermal): Double {
         if (level != PhoneLevel.QUALITY || !outlining) return TeamAskPlanner().minGap
         return if (isCool(thermal)) QUALITY_COOL_GAP else QUALITY_WARM_GAP
     }
 
-    fun stableHits(level: PhoneLevel) = if (level == PhoneLevel.QUALITY) 2 else 3
-    fun centreStableHits(level: PhoneLevel, steady: Boolean): Int? = if (level == PhoneLevel.QUALITY && steady) 1 else null
+    /** Checks a thing must be seen before it is asked: 2 at every level, no one-check shortcut (12/23 review). */
+    @Suppress("UNUSED_PARAMETER")
+    fun stableHits(level: PhoneLevel) = 2
 
     fun checkInterval(level: PhoneLevel, outlinerSeconds: Double?, thermal: Thermal): Double {
         val quick = level == PhoneLevel.QUALITY && isCool(thermal)

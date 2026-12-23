@@ -18,9 +18,9 @@ import java.security.MessageDigest
  * "Download on fast phones only". It is never in the app: the first time a phone is at QUALITY and needs it, it
  * comes down once from our own server (the same place and the same manifest pattern as the What's this? levels:
  * ineedhemp.com/models/rtcam/outliner/), each file checked against the manifest's size and SHA-256, a cut-off file
- * resumed from its last byte (about 49 MB). Cellular is allowed like the What's this? levels, but not while Data
- * Saver is on (the iPhone respects Low Data Mode the same way). A failed try waits 30 s, doubling to 30 min, like
- * the iPhone. Until it is here the FAST stand-in finds the unknowns. The request carries nothing but the file name.
+ * resumed from its last byte (about 49 MB). Automatic, so only on unmetered Wi-Fi (or Ethernet), never on cellular
+ * data or a metered hotspot (12/23 review: an automatic download must not spend someone's data plan). A failed or
+ * not-yet-allowed try waits 30 s, doubling to 30 min. Until it is here the FAST stand-in finds the unknowns. The request carries nothing but the file name.
  */
 object OutlinerModel {
     private const val TAG = "OutlinerModel"
@@ -48,13 +48,13 @@ object OutlinerModel {
         return File(dir, MODEL_FILE).takeIf { it.isFile }
     }
 
-    /** Online, and not on a metered network with Data Saver on. */
+    /** On unmetered Wi-Fi or Ethernet with internet. */
     private fun allowed(context: Context): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
         val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
-        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
-        val metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        return !(metered && cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED)
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
+            (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
     }
 
     /**
@@ -73,7 +73,7 @@ object OutlinerModel {
             lastTry = now
             if (!allowed(app)) {
                 failuresInARow++
-                TeamLog.log("event" to "outliner_download", "state" to "offline or data saver")
+                TeamLog.log("event" to "outliner_download", "state" to "waiting for unmetered wifi")
                 return
             }
             downloading = true

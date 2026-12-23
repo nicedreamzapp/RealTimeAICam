@@ -74,7 +74,7 @@ class PhoneLevelChoiceTest {
 
     @Test fun androidThermalStatusMapsToTheIphonesSteps() {
         assertEquals(Thermal.NOMINAL, Thermal.fromAndroidStatus(0))
-        assertEquals(Thermal.NOMINAL, Thermal.fromAndroidStatus(1))
+        assertEquals(Thermal.FAIR, Thermal.fromAndroidStatus(1))   // LIGHT is not cool (12/23 review)
         assertEquals(Thermal.FAIR, Thermal.fromAndroidStatus(2))
         assertEquals(Thermal.SERIOUS, Thermal.fromAndroidStatus(3))
         assertEquals(Thermal.CRITICAL, Thermal.fromAndroidStatus(4))

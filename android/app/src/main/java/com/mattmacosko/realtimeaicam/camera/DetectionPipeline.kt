@@ -478,25 +478,14 @@ class DetectionPipeline(
         val canvas = letterboxCanvas!!
         canvas.drawColor(Color.BLACK)
 
-        val swap = rotationDegrees == 90 || rotationDegrees == 270
-        val uprightW = if (swap) src.height else src.width
-        val uprightH = if (swap) src.width else src.height
-
-        val scale = min(dstW.toFloat() / uprightW, dstH.toFloat() / uprightH)
-        val padX = (dstW - uprightW * scale) / 2f
-        val padY = (dstH - uprightH * scale) / 2f
-
-        // Rotate around the source center, scale, then move the center to the
-        // middle of the (square) destination — padding falls out symmetric.
-        letterboxMatrix.reset()
-        letterboxMatrix.postTranslate(-src.width / 2f, -src.height / 2f)
-        letterboxMatrix.postRotate(rotationDegrees.toFloat())
-        // Mirror the upright frame horizontally so detections line up with the
-        // (mirrored) front-camera preview.
-        if (mirror) letterboxMatrix.postScale(-1f, 1f)
-        letterboxMatrix.postScale(scale, scale)
-        letterboxMatrix.postTranslate(dstW / 2f, dstH / 2f)
-        canvas.drawBitmap(src, letterboxMatrix, letterboxPaint)
+        // One shared geometry with the team (FrameGeometry): rotate around the centre, mirror the upright frame
+        // for the front camera, scale to fit, centre. Padding falls out symmetric.
+        val (matrix, scale, pad) = com.mattmacosko.realtimeaicam.team.FrameGeometry.letterbox(
+            src.width, src.height, rotationDegrees, mirror, dstW, dstH)
+        val (uprightW, uprightH) = com.mattmacosko.realtimeaicam.team.FrameGeometry.uprightSize(src.width, src.height, rotationDegrees)
+        val padX = pad.first
+        val padY = pad.second
+        canvas.drawBitmap(src, matrix, letterboxPaint)
 
         return LetterboxInfo(
             scale = scale,

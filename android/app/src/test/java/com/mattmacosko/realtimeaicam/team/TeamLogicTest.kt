@@ -92,7 +92,8 @@ class UnknownTrackerTest {
 
     @Test fun aFlickerIsNotStable() {
         val t = UnknownTracker()
-        t.update(listOf(box)); t.update(listOf(box))
+        assertEquals(2, t.stableHits)   // 2 at every level (12/23 review)
+        t.update(listOf(box))
         assertFalse(t.isStable(t.tracks[0]))
         t.update(listOf(box))
         assertTrue(t.isStable(t.tracks[0]))
@@ -331,9 +332,10 @@ class TeamStickyNameTest {
 
 /** "It needs to send the picture to the other model faster." Port of TeamPaceTests. */
 class TeamPaceTest {
-    @Test fun qualityAsksAgainAlmostAtOnceWhenCool() {
+    @Test fun qualityAsksAgainAlmostAtOnceOnlyWhenCool() {
         assertEquals(0.1, TeamPace.minGap(PhoneLevel.QUALITY, true, Thermal.NOMINAL), 0.0)
-        assertEquals(0.1, TeamPace.minGap(PhoneLevel.QUALITY, true, Thermal.FAIR), 0.0)
+        // Cool = thermal status NONE only (12/23 review): LIGHT and MODERATE (FAIR) already take the slower gap.
+        assertEquals(0.6, TeamPace.minGap(PhoneLevel.QUALITY, true, Thermal.FAIR), 0.0)
         assertEquals(0.6, TeamPace.minGap(PhoneLevel.QUALITY, true, Thermal.SERIOUS), 0.0)
         assertEquals(1.5, TeamPace.minGap(PhoneLevel.QUALITY, false, Thermal.NOMINAL), 0.0)
         assertEquals(1.5, TeamPace.minGap(PhoneLevel.FAST, false, Thermal.NOMINAL), 0.0)
@@ -343,36 +345,17 @@ class TeamPaceTest {
     @Test fun qualityChecksUpToFiveTimesASecondFastKeepsThree() {
         assertEquals(0.2, TeamPace.checkInterval(PhoneLevel.QUALITY, null, Thermal.NOMINAL), 1e-9)
         assertEquals(0.22, TeamPace.checkInterval(PhoneLevel.QUALITY, 0.11, Thermal.NOMINAL), 1e-9)
-        assertEquals(1.0 / 3, TeamPace.checkInterval(PhoneLevel.QUALITY, 0.11, Thermal.SERIOUS), 1e-9)
+        assertEquals(1.0 / 3, TeamPace.checkInterval(PhoneLevel.QUALITY, 0.11, Thermal.FAIR), 1e-9)
         assertEquals(0.6, TeamPace.checkInterval(PhoneLevel.QUALITY, 0.2, Thermal.SERIOUS), 1e-9)
         assertEquals(1.0 / 3, TeamPace.checkInterval(PhoneLevel.FAST, null, Thermal.NOMINAL), 1e-9)
     }
 
-    @Test fun aNewThingInTheMiddleCountsOnItsFirstCheckWhenThePhoneIsSteady() {
-        assertEquals(2, TeamPace.stableHits(PhoneLevel.QUALITY))
-        assertEquals(3, TeamPace.stableHits(PhoneLevel.FAST))
-        assertEquals(1, TeamPace.centreStableHits(PhoneLevel.QUALITY, true))
-        assertNull(TeamPace.centreStableHits(PhoneLevel.QUALITY, false))
-        assertNull(TeamPace.centreStableHits(PhoneLevel.FAST, true))
-        assertTrue(TeamPace.steady(0.1))
-        assertFalse(TeamPace.steady(0.8))
-        assertFalse(TeamPace.steady(null))
-        val t = UnknownTracker().apply { stableHits = 2; centreStableHits = 1 }
-        val middle = Box(0.4, 0.4, 0.2, 0.2); val corner = Box(0.0, 0.0, 0.2, 0.2)
-        t.update(listOf(middle, corner))
-        assertTrue(t.isStable(t.tracks[0]))
-        assertFalse(t.isStable(t.tracks[1]))
-        t.update(listOf(middle, corner))
-        assertTrue(t.isStable(t.tracks[1]))
-    }
-
-    @Test fun fastStillNeedsThreeChecks() {
-        val t = UnknownTracker().apply {
-            stableHits = TeamPace.stableHits(PhoneLevel.FAST); centreStableHits = TeamPace.centreStableHits(PhoneLevel.FAST, true)
-        }
+    @Test fun everyLevelNeedsTwoChecksEvenInTheMiddle() {
+        for (l in PhoneLevel.entries) assertEquals(2, TeamPace.stableHits(l))
+        val t = UnknownTracker().apply { stableHits = TeamPace.stableHits(PhoneLevel.QUALITY) }
         val middle = Box(0.4, 0.4, 0.2, 0.2)
-        t.update(listOf(middle)); t.update(listOf(middle))
-        assertFalse(t.isStable(t.tracks[0]))
+        t.update(listOf(middle))
+        assertFalse(t.isStable(t.tracks[0]))   // no one-check shortcut in the middle
         t.update(listOf(middle))
         assertTrue(t.isStable(t.tracks[0]))
     }
@@ -563,5 +546,93 @@ class DescriberAnswerTest {
     @Test fun longSentencesAreNotNames() {
         assertNull(DescriberAnswer.name("This appears to be a kitchen appliance on a counter"))
         assertEquals("toaster", DescriberAnswer.name("Toaster, next to a mug"))
+    }
+}
+
+/** 12/23 review: slow pans, late answers, embedded looks. */
+class TeamReviewFixTest {
+    private val middle = Box(0.35, 0.35, 0.3, 0.3)
+    private val toilet = flatLook(0.92f, 0.92f, 0.90f)
+
+    private fun named(turn: Double? = 0.0): Pair<UnknownTracker, Long> {
+        val t = UnknownTracker()
+        repeat(2) { t.update(listOf(middle), listOf(toilet), it * 0.2, turn) }
+        val id = t.tracks[0].id
+        t.markAsked(id, toilet, turn)
+        assertEquals(UnknownTracker.Landing.LANDED, t.land("toilet", id, toilet, turn))
+        return t to id
+    }
+
+    @Test fun aSlowPanOfAbout17DegreesSendsANameToBeCheckedAgain() {
+        assertEquals(0.30, TeamPace.SLOW_PAN, 0.0)
+        val (t, id) = named(0.0)
+        t.update(listOf(middle), listOf(null), 1.0, 0.2)       // 11 degrees: kept
+        assertEquals("toilet", t.track(id)?.name)
+        t.update(listOf(middle), listOf(null), 1.2, 0.35)      // 20 degrees, nothing to check it against: asked again
+        assertNull(t.track(id)?.name)
+        assertFalse(t.track(id)!!.asked)
+    }
+
+    @Test fun aSlowPanKeepsTheNameWhenTheThingStillLooksTheSame() {
+        val (t, id) = named(0.0)
+        t.update(listOf(middle), listOf(flatLook(0.90f, 0.91f, 0.88f)), 1.0, 0.35)
+        assertEquals("toilet", t.track(id)?.name)
+        t.update(listOf(middle), listOf(null), 1.2, 0.5)       // the pan counts from the last check
+        assertEquals("toilet", t.track(id)?.name)
+    }
+
+    @Test fun aRememberedAnswerIsDroppedAfterASlowPan() {
+        val (t, _) = named(0.0)
+        repeat(5) { t.update(emptyList(), now = 1.0 + it * 0.2, turn = 0.1) }
+        assertEquals(1, t.recentCount)
+        t.update(emptyList(), now = 2.2, turn = 0.45)
+        assertEquals(0, t.recentCount)
+    }
+
+    @Test fun aLateAnswerIsDroppedWhenTheBoxWasMissedSinceTheCropWasSent() {
+        val t = UnknownTracker()
+        repeat(2) { t.update(listOf(middle), listOf(toilet)) }
+        val id = t.tracks[0].id
+        t.markAsked(id)
+        t.update(emptyList())                                  // missed one check while the describer thought
+        t.update(listOf(middle), listOf(toilet))               // back, same look
+        assertEquals(UnknownTracker.Landing.THING_CHANGED, t.land("toilet", id))
+        assertFalse(t.track(id)!!.asked)
+    }
+
+    @Test fun aLateAnswerIsDroppedWhenTheViewDrifted() {
+        val t = UnknownTracker()
+        repeat(2) { t.update(listOf(middle), listOf(toilet)) }
+        val id = t.tracks[0].id
+        val scene = flatLook(0.5f, 0.5f, 0.5f)
+        t.markAsked(id, scene, 1.0)
+        assertEquals(UnknownTracker.Landing.THING_CHANGED, t.land("toilet", id, flatLook(0.85f, 0.5f, 0.5f), 1.0))
+        val u = UnknownTracker()
+        repeat(2) { u.update(listOf(middle), listOf(toilet)) }
+        val id2 = u.tracks[0].id
+        u.markAsked(id2, scene, 1.0)
+        assertEquals(UnknownTracker.Landing.THING_CHANGED, u.land("toilet", id2, scene, 1.35))   // turned 20 degrees
+        val v = UnknownTracker()
+        repeat(2) { v.update(listOf(middle), listOf(toilet)) }
+        val id3 = v.tracks[0].id
+        v.markAsked(id3, scene, 1.0)
+        assertEquals(UnknownTracker.Landing.LANDED, v.land("toilet", id3, flatLook(0.53f, 0.5f, 0.5f), 1.1))   // steady: used
+    }
+
+    @Test fun embeddedLooksUseCosineDistance() {
+        fun unit(vararg v: Float): Look { val n = kotlin.math.sqrt(v.sumOf { (it * it).toDouble() }).toFloat(); return Look(FloatArray(v.size) { v[it] / n }, true) }
+        val a = unit(1f, 0f, 0f); val near = unit(1f, 0.3f, 0f); val far = unit(0.6f, 0.8f, 0f)
+        assertEquals(0f, Look.distance(a, a), 1e-6f)
+        assertTrue(a.matches(near))                            // 1 - 0.958 = 0.042
+        assertFalse(a.matches(far))                            // 1 - 0.6 = 0.4
+        assertEquals(1f, Look.distance(a, flatLook(1f, 0f, 0f)))   // a colour look never matches an embedding
+        assertEquals(0.20f, Look.SAME_EMBEDDING)
+    }
+
+    @Test fun theEmbeddersBrightnessEveningOutIsTheSameForADarkerCopy() {
+        val x = FloatArray(300) { ((it * 37) % 100) / 100f * 0.6f + 0.2f }
+        val dark = FloatArray(300) { x[it] * 0.6f }
+        LookEmbedder.normalize(x); LookEmbedder.normalize(dark)
+        for (i in x.indices) assertEquals(x[i], dark[i], 1e-4f)
     }
 }

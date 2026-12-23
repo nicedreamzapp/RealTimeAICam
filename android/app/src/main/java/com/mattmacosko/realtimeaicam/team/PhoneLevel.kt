@@ -31,7 +31,8 @@ enum class PhoneLevel(val raw: String) {
 
 /**
  * The phone's heat, in the iPhone's four steps so the rules read the same. Android's thermal status
- * (PowerManager): NONE and LIGHT are nominal, MODERATE is fair, SEVERE is serious, CRITICAL and above critical.
+ * (PowerManager): NONE is nominal, LIGHT and MODERATE are fair, SEVERE is serious, CRITICAL and above critical.
+ * Only NONE counts as cool for the quicker QUALITY pace (TeamPace.isCool).
  */
 enum class Thermal {
     NOMINAL, FAIR, SERIOUS, CRITICAL;
@@ -39,8 +40,8 @@ enum class Thermal {
     companion object {
         /** PowerManager.THERMAL_STATUS_* (0 none ... 6 shutdown). */
         fun fromAndroidStatus(status: Int): Thermal = when {
-            status <= 1 -> NOMINAL
-            status == 2 -> FAIR
+            status <= 0 -> NOMINAL
+            status <= 2 -> FAIR
             status == 3 -> SERIOUS
             else -> CRITICAL
         }
