@@ -10,13 +10,20 @@ import Foundation
 /// Exported the maker's way (fp16, 640, end-to-end head, no NMS): one output of up to 1,000 rows
 /// `x1 y1 x2 y2 score class` + 32 mask weights (in the 640 px letterboxed input), and 32 mask prototypes on a
 /// 160 x 160 grid. Loaded only at QUALITY (SpotterTeam), let go when the level steps down. On the iPhone 12 it takes
-/// about 480 ms a frame, which is why FAST and BASIC never load it. Not thread safe: the team's queue only.
+/// about 480 ms a frame, which is why FAST and BASIC never load it. Not in the app: downloaded from our server the
+/// first time a QUALITY phone needs it (OutlinerStore). Not thread safe: the team's queue only.
 final class Outliner {
     static let modelName = "yoloe26s_pf"
     static let inputSize = 640
     static let gridSize = 160
 
-    static var isBundled: Bool { Bundle.main.url(forResource: modelName, withExtension: "mlmodelc") != nil }
+    /// The compiled model: the downloaded copy (OutlinerStore), or one inside the app if a build ever carries it.
+    static var modelURL: URL? {
+        Bundle.main.url(forResource: modelName, withExtension: "mlmodelc") ?? OutlinerStore.modelURL()
+    }
+
+    /// Whether the outliner is on the phone and can be loaded now.
+    static var isAvailable: Bool { modelURL != nil }
 
     private let model: MLModel
     private let inputName: String
@@ -25,7 +32,7 @@ final class Outliner {
     private var pool: CVPixelBufferPool?
 
     init?() {
-        guard let url = Bundle.main.url(forResource: Self.modelName, withExtension: "mlmodelc") else { return nil }
+        guard let url = Self.modelURL else { return nil }
         let config = MLModelConfiguration()
         config.computeUnits = .all
         guard let model = try? MLModel(contentsOf: url, configuration: config) else { return nil }

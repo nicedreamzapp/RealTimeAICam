@@ -17,6 +17,12 @@ if [ -n "$links" ]; then
 fi
 
 echo "no symlinks in $(basename "$APP")"
+
+# QUALITY's outliner downloads from our server on QUALITY phones only (OutlinerStore); it must not ride in the app.
+if find "$APP" -name 'yoloe26s_pf.mlmodelc' | grep -q .; then
+    echo "yoloe26s_pf.mlmodelc is in the bundle: it downloads on QUALITY phones only, take it out" >&2
+    exit 1
+fi
 for d in VisionModel NarratorModel; do
     [ -d "$APP/$d" ] && echo "$d: $(find "$APP/$d" -type f | wc -l | tr -d ' ') files, $(du -sh "$APP/$d" | cut -f1)"
 done

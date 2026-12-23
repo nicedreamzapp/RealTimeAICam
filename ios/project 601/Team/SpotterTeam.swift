@@ -73,6 +73,18 @@ final class SpotterTeam: @unchecked Sendable {
     init(checksPerSecond: Double = 3, store: TeachingExamples = .shared) {
         self.checksPerSecond = checksPerSecond
         self.store = store
+        arrival = NotificationCenter.default.addObserver(forName: OutlinerDownloader.readyNotification, object: nil,
+                                                         queue: nil) { [weak self] _ in self?.outlinerArrived() }
+    }
+
+    deinit { if let arrival { NotificationCenter.default.removeObserver(arrival) } }
+
+    private var arrival: NSObjectProtocol?
+
+    /// The outliner finished downloading: load it now if the team is still at QUALITY.
+    private func outlinerArrived() {
+        lock.lock(); let level = self.level; let run = running; lock.unlock()
+        if run && level == .quality { setLevel(level) }
     }
 
     private static func now() -> TimeInterval { CACurrentMediaTime() }
@@ -108,11 +120,17 @@ final class SpotterTeam: @unchecked Sendable {
     /// The phone's level now (PhoneLevels). FAST asks about the unknown nearest the middle first; QUALITY loads the
     /// outliner (and asks nearest the middle first too); anything below QUALITY lets the outliner go. Any thread.
     func setLevel(_ level: PhoneLevel) {
-        lock.lock()
-        var want = level == .quality && running && !outlinerFailed && Outliner.isBundled
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("-outlinerOff") { want = false }   // QUALITY with saliency, to compare
+        let off = ProcessInfo.processInfo.arguments.contains("-outlinerOff")   // QUALITY with saliency, to compare
+        #else
+        let off = false
         #endif
+        let available = Outliner.isAvailable
+        // Not on the phone yet: QUALITY fetches it from our server (OutlinerStore); saliency stands in meanwhile and
+        // `outlinerArrived` loads it the moment it is installed. FAST and BASIC never fetch it.
+        if level == .quality && !available && !off { OutlinerDownloader.shared.request(level: level, outlinerOff: off) }
+        lock.lock()
+        let want = level == .quality && running && !outlinerFailed && available && !off
         self.level = level
         outlinerWanted = want
         let load = want && outliner == nil && !outlinerLoading
@@ -155,7 +173,7 @@ final class SpotterTeam: @unchecked Sendable {
             outlinerLoading = false
             let keep = made != nil && outlinerWanted && running
             if keep { outliner = made; outlinerSeconds = nil; outlinerFrames = 0; outlineFailures = 0 }
-            if made == nil { outlinerFailed = true }   // no model on this build: saliency for the session
+            if made == nil { outlinerFailed = true }   // the model would not load: saliency for the session
             applyAskPace()
             lock.unlock()
             TeamLog.log(["event": "outliner_load", "ok": made != nil, "kept": keep,

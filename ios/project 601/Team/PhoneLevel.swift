@@ -75,7 +75,7 @@ enum PhoneLevelRules {
     /// The level for the self-test's numbers. `describerSeconds` nil = no describer could be timed (no model on the
     /// phone, or it failed): the 601 alone. `outlinerMs`: one YOLOE frame, timed only when the rest says QUALITY;
     /// over `maxOutlinerMs` caps the phone at FAST, so it doesn't step up to QUALITY and straight back down forever.
-    /// Nil = not timed (no outliner in this build): QUALITY runs with saliency.
+    /// Nil = not timed (the outliner is not downloaded yet): QUALITY, which fetches it; saliency stands in meanwhile.
     static func level(spotterFps: Double, describerSeconds: Double?, outlinerMs: Double? = nil) -> PhoneLevel {
         guard spotterFps >= minSpotterFps, let s = describerSeconds, s > 0 else { return .basic }
         if s <= qualityMaxDescriberSeconds { return PhoneLevelGovernor.outlinerSlow(outlinerMs) ? .fast : .quality }
@@ -96,12 +96,14 @@ enum PhoneLevelRules {
         !(r.level == .basic && r.spotterFps >= minSpotterFps && r.describerSeconds != nil)
     }
 
-    /// Whether the self-test must run (again): never run, the app or the OS changed, or last time there was no
-    /// describer to time and now there is one (so the level can rise once a model arrives).
+    /// Whether the self-test must run (again): never run, the app or the OS changed, last time there was no
+    /// describer to time and now there is one (so the level can rise once a model arrives), or a QUALITY pick made
+    /// before the outliner was downloaded and it is on the phone now (so a phone too slow for it is capped at FAST).
     static func needsTest(stored: PhoneSelfTestResult?, appVersion: String, osVersion: String,
-                          describerAvailable: Bool) -> Bool {
+                          describerAvailable: Bool, outlinerAvailable: Bool = false) -> Bool {
         guard let stored else { return true }
         if stored.appVersion != appVersion || stored.osVersion != osVersion { return true }
+        if stored.level == .quality && stored.outlinerMs == nil && outlinerAvailable { return true }
         return stored.describerSeconds == nil && describerAvailable
     }
 }

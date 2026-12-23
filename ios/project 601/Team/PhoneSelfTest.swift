@@ -11,7 +11,9 @@ import UIKit
 ///    camera uses, a few times; frames a second from the median.
 /// 2. The describer: "what's this?" on a crop of the same photo (the display case), only when a vision model is
 ///    already on the phone; the first answer warms it up, the second is timed. Its answer time picks QUALITY, FAST or BASIC (PhoneLevelRules).
-/// 3. The outliner (YOLOE): one warm frame, only when 1 and 2 say QUALITY; too slow caps the phone at FAST.
+/// 3. The outliner (YOLOE): one warm frame, only when 1 and 2 say QUALITY and it is already on the phone; too slow
+///    caps the phone at FAST. It is downloaded only after a QUALITY pick (OutlinerStore), so the first test runs
+///    without it and the next launch after it arrives measures again with it.
 /// The result is stored and written to the team log.
 enum PhoneSelfTest {
     static let storeKey = "phoneSelfTest"
@@ -65,7 +67,8 @@ enum PhoneSelfTest {
         if ProcessInfo.processInfo.arguments.contains("-phoneSelfTestAgain") { old = nil }
         #endif
         if !PhoneLevelRules.needsTest(stored: old, appVersion: appVersion, osVersion: osVersion,
-                                      describerAvailable: describerAvailable), let old {
+                                      describerAvailable: describerAvailable,
+                                      outlinerAvailable: Outliner.isAvailable), let old {
             levels.adopt(old)
             log(old, source: "stored")
             return
@@ -169,9 +172,9 @@ enum PhoneSelfTest {
     // MARK: - The outliner
 
     /// One warm YOLOE frame (Outliner) on the bundled photo as a camera-sized frame, in ms; the first frame warms
-    /// it up and is not counted. Nil when there is no outliner in this build. The model is let go afterwards.
+    /// it up and is not counted. Nil when the outliner is not on the phone (yet). The model is let go afterwards.
     static func measureOutliner() -> Double? {
-        guard Outliner.isBundled, let photo = photo(), let frame = cameraSizedFrame(photo),
+        guard Outliner.isAvailable, let photo = photo(), let frame = cameraSizedFrame(photo),
               let outliner = Outliner() else { return nil }
         _ = outliner.timeFrame(frame)
         return outliner.timeFrame(frame)
