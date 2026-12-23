@@ -23,6 +23,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mattmacosko.realtimeaicam.detection.Detection
+import com.mattmacosko.realtimeaicam.detection.DetectionSource
+import androidx.compose.ui.graphics.PathEffect
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -58,7 +60,9 @@ fun DetectionOverlay(
     // changes. Scores in here changed every frame and TalkBack re-read the
     // stop each time, cutting itself off after a letter (Blind Android Users,
     // 2026-09-25).
+    // A box still waiting for the describer's name is not in the list (the team, 12/18).
     val names = detections
+        .filter { it.source != DetectionSource.UNKNOWN }
         .map { try { com.mattmacosko.realtimeaicam.camera.SpeakableText.className(it.className) } catch (t: Throwable) { it.className.lowercase() } }
         .distinct()
         .sorted()
@@ -106,23 +110,33 @@ fun DetectionOverlay(
             val boxW = detection.rect.width() * frameWidth * scale
             val boxH = detection.rect.height() * frameHeight * scale
 
-            // Bounding box: soft fill + stroke (matches iOS 0.15 / 0.5 opacities)
-            drawRoundRect(
+            // Bounding box: soft fill + stroke (matches iOS 0.15 / 0.5 opacities). A thing the 601 has no name
+            // for yet is a dashed white outline while the describer is asked about it (the team, 12/18).
+            val unknown = detection.source == DetectionSource.UNKNOWN
+            if (!unknown) drawRoundRect(
                 color = color.copy(alpha = 0.15f),
                 topLeft = Offset(left, top),
                 size = Size(boxW, boxH),
                 cornerRadius = CornerRadius(cornerRadius, cornerRadius),
             )
             drawRoundRect(
-                color = color.copy(alpha = 0.5f),
+                color = if (unknown) Color.White.copy(alpha = 0.7f) else color.copy(alpha = 0.5f),
                 topLeft = Offset(left, top),
                 size = Size(boxW, boxH),
                 cornerRadius = CornerRadius(cornerRadius, cornerRadius),
-                style = Stroke(width = strokeWidth),
+                style = Stroke(
+                    width = strokeWidth,
+                    pathEffect = if (unknown) PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 5.dp.toPx())) else null,
+                ),
             )
 
-            // Label chip: "class 85%"
-            val label = "${detection.className.lowercase()} ${(detection.score * 100).roundToInt()}%"
+            // Label chip: "class 85%"; the team's boxes: "?" while unknown, the describer's name (no percent: it
+            // has no score) once named.
+            val label = when (detection.source) {
+                DetectionSource.UNKNOWN -> "?"
+                DetectionSource.DESCRIBER -> detection.className.lowercase()
+                DetectionSource.SPOTTER -> "${detection.className.lowercase()} ${(detection.score * 100).roundToInt()}%"
+            }
             val textWidth = textPaint.measureText(label)
             val chipWidth = textWidth + chipPadH * 2
 

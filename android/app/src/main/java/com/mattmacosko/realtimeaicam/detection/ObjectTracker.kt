@@ -8,7 +8,14 @@ import kotlin.math.min
  * Port of the iOS ObjectTracker (project 601): smooths bounding boxes and
  * maintains stable track IDs across frames so boxes don't flicker.
  */
-class ObjectTracker {
+class ObjectTracker(
+    /**
+     * Keep showing (and saying) a box for a few frames after the 601 last saw it. Object Detection turns this
+     * off (Matt 12/22: names stuck to things no longer there): a box is only out while the 601 really sees it;
+     * the track itself still lives on for persistenceFrames so its ID and colour come back with it.
+     */
+    private val holdAfterLoss: Boolean = true,
+) {
 
     // Same tuning as iOS
     private val positionSmoothingFactor = 0.6f     // 0 = none, 1 = frozen
@@ -97,7 +104,7 @@ class ObjectTracker {
         }
 
         return tracks.values
-            .filter { it.isVisible && it.confidence > 0.1f }
+            .filter { it.isVisible && it.confidence > 0.1f && (holdAfterLoss || it.lastSeenFrame == frameCount) }
             .map {
                 Detection(
                     trackId = it.id,

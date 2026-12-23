@@ -47,8 +47,24 @@ class MainActivity : ComponentActivity() {
         com.mattmacosko.realtimeaicam.translation.YourLanguage.choice.value =
             com.mattmacosko.realtimeaicam.translation.YourLanguage.code(this)
         com.mattmacosko.realtimeaicam.translation.YourLanguage.refresh()
+        // The team's log (test builds only) and where live level steps are written.
+        com.mattmacosko.realtimeaicam.team.TeamLog.init(this)
+        com.mattmacosko.realtimeaicam.team.PhoneLevels.onStep = { step, ceiling, fps, heat, outlinerMs ->
+            val (dir, to) = when (step) {
+                is com.mattmacosko.realtimeaicam.team.PhoneLevelGovernor.Step.Down -> "down" to step.to
+                is com.mattmacosko.realtimeaicam.team.PhoneLevelGovernor.Step.Up -> "up" to step.to
+            }
+            com.mattmacosko.realtimeaicam.team.TeamLog.log("event" to "phone_level_step", "dir" to dir, "level" to to.raw,
+                "ceiling" to ceiling.raw, "spotter_fps" to Math.round(fps * 10) / 10.0, "thermal" to heat.name,
+                "outliner_ms" to outlinerMs?.let { Math.round(it) })
+        }
         // Test builds only: `-e userLanguage es` sets Your language.
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            // `-e phoneLevel quality|fast|basic` fixes the team's level; `-e phoneSelfTestAgain 1` measures again.
+            intent.getStringExtra("phoneLevel")?.let {
+                com.mattmacosko.realtimeaicam.team.PhoneLevels.forcedLevel = com.mattmacosko.realtimeaicam.team.PhoneLevel.fromRaw(it)
+            }
+            if (intent.getStringExtra("phoneSelfTestAgain") != null) com.mattmacosko.realtimeaicam.team.PhoneSelfTest.measureAgain = true
             intent.getStringExtra("userLanguage")?.let { com.mattmacosko.realtimeaicam.translation.YourLanguage.set(this, it) }
             // `-e readFrom fr` sets the Read pill's page language (translate mode).
             intent.getStringExtra("readFrom")?.let {

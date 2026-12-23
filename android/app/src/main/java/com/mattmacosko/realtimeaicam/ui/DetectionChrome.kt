@@ -139,8 +139,10 @@ fun DetectionChrome(
             BackPill(onBack)
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 FpsChip(state.fps)
-                if (state.detections.isNotEmpty()) {
-                    CountChip(state.detections.size)
+                // Named things in view: the 601's and the describer's; a box still waiting for a name is not counted.
+                val namedCount = state.detections.count { it.source != com.mattmacosko.realtimeaicam.detection.DetectionSource.UNKNOWN }
+                if (namedCount > 0) {
+                    CountChip(namedCount)
                 }
             }
         }
