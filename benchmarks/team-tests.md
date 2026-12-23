@@ -1,6 +1,6 @@
 # Naming more of the room: the team tests
 
-> **Living document.** Last updated 2026-12-20. These tests are on the `hybrid-team` branch of the iPhone app and are not in a store build yet. Back to the [model tests](README.md).
+> **Living document.** Last updated 2026-12-20. These tests are on the iPhone app; the team ships in iPhone 1.4.5 and Android 1.31. Back to the [model tests](README.md).
 
 **Summary.** Object Detection's 601-class spotter only knows 601 kinds of things, so we added a "team": the spotter keeps working every frame, and the vision model already on the phone (the describer) names the things it does not know. On photos, today's team named about 0.5 things right per room. Adding an outliner that traces every thing in view (YOLOE-26s, prompt-free) and asking the describer about each outline named about 6.9 right per room, with 3.0 wrong. That outliner is too slow for older phones, so each phone now runs a short self-test and picks a level: QUALITY, FAST or BASIC.
 

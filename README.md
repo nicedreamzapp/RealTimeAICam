@@ -29,6 +29,32 @@ This repo: ⭐ **14** stars · models on Hugging Face: [Vision-Narrator-0.8B-4bi
 
 </div>
 
+### 🆕 New in iPhone 1.4.5 and Android 1.31: Object Detection names more than 601 things
+
+Object Detection used to know exactly 601 kinds of things. Anything else in the room was invisible, and so was anything the detector happened to miss. Now three helpers work as a team, all on the phone:
+
+- **The spotter** (YOLOv8n trained on Google's Open Images) still boxes the 601 things it knows, every frame.
+- **The outliner** (YOLOE-26s, prompt-free) traces the outline of everything else in view, even things it has no name for.
+- **The describer** (LFM3-Omni-2B, the same model behind What's this?) looks at each outlined thing, closest to the middle of the screen first, and gives it a short name. That name is drawn and spoken like any 601 object.
+
+**It stays quiet when it isn't sure.** Vague or garbled names like "white object" or "wall" are never spoken. A wrong name is worse than no name.
+
+**Names stay with the right thing.** Each name is tied to what the thing looks like (Apple Vision feature prints on iPhone, a small on-device image embedder on Android), not to where it sat on the screen. Turning the phone about 17 degrees makes every name prove itself again, and an answer that arrives after the view changed is thrown away. This came straight from real use: in an early build a lamp got called the bed after the phone swung over, and that can't happen now.
+
+**Fast on fast phones, smooth on older ones.** The app never looks up what phone you have. It times itself the first time Object Detection runs and picks a level:
+
+| Level | What it does | Example |
+|---|---|---|
+| **Quality** | The full team. A new thing in the middle gets a name in about half a second. | iPhone 18 Pro Max |
+| **Fast** | Names the unknown thing nearest the middle of the screen. | iPhone 12 Pro Max |
+| **Basic** | The 601 spotter alone, as before. | Older or busy phones |
+
+If the phone gets hot or drops below 20 frames a second, it steps down a level, and steps back up when it cools. Only Quality phones download the outliner (about 24 MB on iPhone, 49 MB on Android), once, automatically, on Wi-Fi only, from our own server, so the app stays the same size for everyone else.
+
+**The numbers.** On 45 indoor test photos, the old way named about 0.5 things right per room. The team names about 5 right per room, with about 1.5 wrong (3.8 right and 2.1 wrong on 40 held-out photos, so there's room to grow). Every test, file and caveat is on the [team tests page](benchmarks/team-tests.md).
+
+I built RealTime AI Cam to dive into learning object detection and AI. It's my passion, and if I can help people along the way while I'm building it, that is my goal. That's why it's free and open source.
+
 ### 🧭 Where RealTime AI Cam is going
 
 This is a no-holds-barred app for blind and low-vision people, and it keeps getting better with every update. When a better on-device model shows up, we test it on real photos, publish the results in the [living benchmark](benchmarks/), and ship the winner.
@@ -39,7 +65,7 @@ This is a no-holds-barred app for blind and low-vision people, and it keeps gett
 
 **Live Room Mode (in the works).** Hold the phone up and it describes the room, remembers what it already told you, and only speaks up when something new shows up or something needs your attention. [Read the plan](roadmap/live-room-mode.md).
 
-**Beyond 601 objects.** The live detector knows 601 kinds of things today. The vision model can already name almost anything it sees, and the goal is for the live view to know thousands of things, all still on the phone.
+**Beyond 601 objects.** Since 1.4.5 / 1.31 the live view names things outside its 601 list (see above). Next: score live room walks against what's really in the room, and keep pushing toward thousands of things, all still on the phone.
 
 <div align="center">
 
