@@ -81,19 +81,104 @@ enum TeamGeometry {
     }
 }
 
+/// How a thing looks, coarsely: the average colour of each cell of a small grid over its box (Matt 12/22: names
+/// stuck to the wrong things as the camera moved, "it's still saying it's a toilet" while pointed at a hairbrush).
+/// A name is kept or reused only while the thing under the box still looks like the thing that was named.
+struct Look: Equatable {
+    /// Cells across and down.
+    static let grid = 4
+    /// Mean difference (0...1 per colour channel) at or under which two looks are the same thing. A flicker or a
+    /// small move of the same thing stays well under it; a different thing in the same place goes over it.
+    static let sameThing: Float = 0.12
+
+    /// `grid * grid * 3` values, 0...1, row by row, RGB.
+    let values: [Float]
+
+    static func distance(_ a: Look, _ b: Look) -> Float {
+        guard a.values.count == b.values.count, !a.values.isEmpty else { return 1 }
+        var sum: Float = 0
+        for i in a.values.indices { sum += abs(a.values[i] - b.values[i]) }
+        return sum / Float(a.values.count)
+    }
+
+    func matches(_ other: Look) -> Bool { Look.distance(self, other) <= Look.sameThing }
+}
+
+/// A small RGBA picture of the whole frame (about 96 px wide), made once per check. Looks are read from it
+/// on the CPU, so a box costs a few hundred additions, not a render.
+struct Thumb {
+    let width: Int
+    let height: Int
+    /// RGBA, 8 bits a channel, row by row from the top.
+    let rgba: [UInt8]
+
+    /// The look of `rect` (top-left normalised), or nil when it covers less than one pixel a cell.
+    func look(_ rect: CGRect, grid: Int = Look.grid) -> Look? {
+        let r = rect.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard !r.isNull, width > 0, height > 0, rgba.count >= width * height * 4 else { return nil }
+        let x0 = Int((r.minX * CGFloat(width)).rounded(.down)), x1 = Int((r.maxX * CGFloat(width)).rounded(.up))
+        let y0 = Int((r.minY * CGFloat(height)).rounded(.down)), y1 = Int((r.maxY * CGFloat(height)).rounded(.up))
+        let w = min(width, x1) - x0, h = min(height, y1) - y0
+        guard w >= grid, h >= grid else { return nil }
+        var values = [Float](repeating: 0, count: grid * grid * 3)
+        for gy in 0 ..< grid {
+            let ya = y0 + gy * h / grid, yb = y0 + (gy + 1) * h / grid
+            for gx in 0 ..< grid {
+                let xa = x0 + gx * w / grid, xb = x0 + (gx + 1) * w / grid
+                var sr = 0, sg = 0, sb = 0
+                for y in ya ..< yb {
+                    var i = (y * width + xa) * 4
+                    for _ in xa ..< xb { sr += Int(rgba[i]); sg += Int(rgba[i + 1]); sb += Int(rgba[i + 2]); i += 4 }
+                }
+                let n = Float(max(1, (yb - ya) * (xb - xa))) * 255
+                let c = (gy * grid + gx) * 3
+                values[c] = Float(sr) / n; values[c + 1] = Float(sg) / n; values[c + 2] = Float(sb) / n
+            }
+        }
+        return Look(values: values)
+    }
+
+    /// The whole frame's look (a finer grid), to notice the phone being turned to a new view.
+    var sceneLook: Look? { look(CGRect(x: 0, y: 0, width: 1, height: 1), grid: 8) }
+}
+
 /// Keeps an ID on each unknown thing across the low-rate saliency checks, so a thing is asked about once and its
-/// answer stays on it. (ObjectTracker is the spotter's: a singleton on the 601's own frame clock that matches by
-/// class name, which an unknown thing does not have yet. This one also carries the question and the answer.)
+/// answer stays on it, but only while it is the same thing: each answer keeps the look of what was named (Look),
+/// and a box that now shows something else (the phone panned, the box slid onto a neighbour, a new thing took the
+/// old one's place) loses the name and is asked about fresh. (ObjectTracker is the spotter's: a singleton on the
+/// 601's own frame clock that matches by class name, which an unknown thing does not have yet. This one also
+/// carries the question and the answer.)
 struct UnknownTracker {
     struct Track: Equatable {
         let id: UUID
         var rect: CGRect
         var hits: Int          // checks in a row it was seen
         var misses: Int        // checks in a row it was not
-        var asked = false      // the describer was asked (once, ever, per track)
+        var asked = false      // the describer was asked about what is in this box now
         var answered = false   // the describer's answer came back
         var name: String?      // the describer's answer; nil while unknown or when it was unsure
         var confirmed = false  // reached `stableHits` once; a missed check or two no longer hides it
+        /// How the thing looked when it was named (or when the answer was last checked against it).
+        var look: Look? = nil
+        /// Where it was when named; a big move or size change with no look to check against loses the name.
+        var namedRect: CGRect? = nil
+        /// How the box looked on the last check it was seen.
+        var lastLook: Look? = nil
+        /// What was in the box when the describer was asked (its answer is only for that).
+        var askedLook: Look? = nil
+        var askedRect: CGRect? = nil
+        /// The phone moved to a new view: the name must be checked against the thing's look before it is kept.
+        var needsRecheck = false
+    }
+
+    /// What became of an answer when it came back.
+    enum Landing: Equatable {
+        /// It is on its track now.
+        case landed
+        /// The track is gone.
+        case gone
+        /// The box shows something else now (the camera moved while the describer thought): not used, asked again.
+        case thingChanged
     }
 
     var matchIoU: CGFloat = 0.3
@@ -102,61 +187,123 @@ struct UnknownTracker {
     /// Dropped after this many checks in a row without it.
     var maxMisses = 3
     var smoothing: CGFloat = 0.5
-    /// How many checks (about 3 a second) an answer is remembered after its thing left the frame.
-    var rememberChecks = 180
+    /// How long an answer is remembered after its thing left the frame, in seconds (was about a minute until 12/22,
+    /// which let names land on other things in the same spot of the screen).
+    var rememberSeconds: TimeInterval = 5
 
     private(set) var tracks: [Track] = []
     /// Answers for things that just left: saliency flickers, and a thing that drops out for a moment comes back
-    /// as a new track. It takes the old answer (a name or "unsure") instead of being asked again.
-    private(set) var recent: [(rect: CGRect, name: String?, check: Int)] = []
+    /// as a new track. It takes the old answer (a name or "unsure") instead of being asked again, if it looks the
+    /// same (the 12/18 ceiling panel asked 11 times in 2 minutes).
+    private(set) var recent: [(rect: CGRect, name: String?, look: Look, time: TimeInterval)] = []
+    /// Names taken off boxes on the last update because the thing under them changed (for the team log).
+    private(set) var lastForgotten = 0
     private var checkCount = 0
 
-    mutating func reset() { tracks = []; recent = []; checkCount = 0 }
+    mutating func reset() { tracks = []; recent = []; checkCount = 0; lastForgotten = 0 }
 
-    /// An answer already given for a thing in the same place (a live track or one that just left).
-    private func knownAnswer(for b: CGRect) -> (found: Bool, name: String?) {
-        func same(_ r: CGRect) -> Bool {
-            TeamGeometry.iou(r, b) >= 0.2 || TeamGeometry.covered(b, by: r) >= 0.5 || TeamGeometry.covered(r, by: b) >= 0.5
-        }
-        if let t = tracks.first(where: { $0.answered && same($0.rect) }) { return (true, t.name) }
-        if let r = recent.last(where: { same($0.rect) }) { return (true, r.name) }
-        return (false, nil)
+    static func samePlace(_ r: CGRect, _ b: CGRect) -> Bool {
+        TeamGeometry.iou(r, b) >= 0.2 || TeamGeometry.covered(b, by: r) >= 0.5 || TeamGeometry.covered(r, by: b) >= 0.5
     }
 
-    /// One saliency check's unknown boxes. Returns the tracks after the update.
+    /// The box moved more than half its size or grew or shrank more than twice since `from`.
+    static func movedFar(from a: CGRect, to b: CGRect) -> Bool {
+        let size = max(a.width, a.height, 0.0001)
+        let moved = hypot(a.midX - b.midX, a.midY - b.midY) / size
+        let areaA = TeamGeometry.area(a), areaB = TeamGeometry.area(b)
+        guard areaA > 0, areaB > 0 else { return true }
+        let ratio = areaB / areaA
+        return moved > 0.5 || ratio > 2 || ratio < 0.5
+    }
+
+    /// An answer already given for this same thing: in the same place AND looking the same (a live track or one
+    /// that just left). With no look, nothing is reused: it is asked.
+    private func knownAnswer(for b: CGRect, look: Look?) -> (found: Bool, name: String?, look: Look?) {
+        guard let look else { return (false, nil, nil) }
+        if let t = tracks.first(where: { $0.answered && !$0.needsRecheck && Self.samePlace($0.rect, b)
+            && ($0.look.map { $0.matches(look) } ?? false) }) {
+            return (true, t.name, t.look)
+        }
+        if let r = recent.last(where: { Self.samePlace($0.rect, b) && $0.look.matches(look) }) { return (true, r.name, r.look) }
+        return (false, nil, nil)
+    }
+
+    /// Takes the answer off a track: what is in the box now is asked about fresh.
+    private mutating func forget(_ i: Int) {
+        tracks[i].asked = false
+        tracks[i].answered = false
+        tracks[i].name = nil
+        tracks[i].look = nil
+        tracks[i].namedRect = nil
+        tracks[i].askedLook = nil
+        tracks[i].askedRect = nil
+        tracks[i].needsRecheck = false
+        lastForgotten += 1
+    }
+
+    /// One check's unknown boxes and, in the same order, how each looks (nil when it could not be read). `now` is
+    /// the check's time in seconds (by default, a third of a second a check). Returns the tracks after the update.
     @discardableResult
-    mutating func update(with boxes: [CGRect]) -> [Track] {
-        var unmatched = boxes
+    mutating func update(with boxes: [CGRect], looks: [Look?] = [], now: TimeInterval? = nil) -> [Track] {
+        checkCount += 1
+        lastForgotten = 0
+        let time = now ?? Double(checkCount) / 3
+        var unmatched = Array(boxes.enumerated().map { (rect: $0.element, look: $0.offset < looks.count ? looks[$0.offset] : nil) })
         for i in tracks.indices {
             var best: (index: Int, iou: CGFloat)?
             for (j, b) in unmatched.enumerated() {
-                let v = TeamGeometry.iou(tracks[i].rect, b)
+                let v = TeamGeometry.iou(tracks[i].rect, b.rect)
                 if v >= matchIoU, v > (best?.iou ?? 0) { best = (j, v) }
             }
             if let best {
                 let b = unmatched.remove(at: best.index)
                 let s = smoothing, r = tracks[i].rect
-                tracks[i].rect = CGRect(x: r.minX * s + b.minX * (1 - s), y: r.minY * s + b.minY * (1 - s),
-                                        width: r.width * s + b.width * (1 - s), height: r.height * s + b.height * (1 - s))
+                tracks[i].rect = CGRect(x: r.minX * s + b.rect.minX * (1 - s), y: r.minY * s + b.rect.minY * (1 - s),
+                                        width: r.width * s + b.rect.width * (1 - s), height: r.height * s + b.rect.height * (1 - s))
                 tracks[i].hits += 1
                 tracks[i].misses = 0
+                tracks[i].lastLook = b.look
                 if tracks[i].hits >= stableHits { tracks[i].confirmed = true }
+                if tracks[i].answered { recheck(i, box: b.rect, look: b.look) }
             } else {
                 tracks[i].misses += 1
                 tracks[i].hits = 0
             }
         }
-        checkCount += 1
-        for t in tracks where t.misses > maxMisses && t.answered { recent.append((t.rect, t.name, checkCount)) }
-        recent.removeAll { checkCount - $0.check > rememberChecks }
+        for t in tracks where t.misses > maxMisses && t.answered && !t.needsRecheck {
+            if let look = t.look { recent.append((t.rect, t.name, look, time)) }
+        }
+        recent.removeAll { time - $0.time > rememberSeconds }
         tracks.removeAll { $0.misses > maxMisses }
         for b in unmatched {
-            var t = Track(id: UUID(), rect: b, hits: 1, misses: 0, confirmed: stableHits <= 1)
-            let known = knownAnswer(for: b)
-            if known.found { t.asked = true; t.answered = true; t.name = known.name }
+            var t = Track(id: UUID(), rect: b.rect, hits: 1, misses: 0, confirmed: stableHits <= 1)
+            t.lastLook = b.look
+            let known = knownAnswer(for: b.rect, look: b.look)
+            if known.found {
+                t.asked = true; t.answered = true; t.name = known.name; t.look = known.look; t.namedRect = b.rect
+            }
             tracks.append(t)
         }
         return tracks
+    }
+
+    /// A named track was seen again: keep its name only if it is still the same thing.
+    private mutating func recheck(_ i: Int, box: CGRect, look: Look?) {
+        if let named = tracks[i].look, let look {
+            if named.matches(look) { tracks[i].needsRecheck = false } else { forget(i) }
+            return
+        }
+        // Nothing to compare: after the phone moved, or once the box has moved far from where it was named, the
+        // name can't be trusted.
+        let far = tracks[i].namedRect.map { Self.movedFar(from: $0, to: box) } ?? false
+        if tracks[i].needsRecheck || far { forget(i) }
+    }
+
+    /// The phone was turned to a new view (the whole frame changed): answers for things that left are forgotten,
+    /// and every name on screen must match its thing's look again before it is kept.
+    mutating func sceneChanged() {
+        recent.removeAll()
+        for i in tracks.indices where tracks[i].answered { tracks[i].needsRecheck = true }
     }
 
     /// The thing just went under a 601 box (the spotter can name it after all): forget it.
@@ -167,22 +314,43 @@ struct UnknownTracker {
     func isStable(_ t: Track) -> Bool { t.confirmed || t.hits >= stableHits }
 
     /// What is drawn and spoken: stable things, except ones the describer was unsure about (no "?" box that
-    /// never gets a name).
-    func visible() -> [Track] { tracks.filter { isStable($0) && !($0.answered && $0.name == nil) } }
-
-    mutating func markAsked(_ id: UUID) {
-        if let i = tracks.firstIndex(where: { $0.id == id }) { tracks[i].asked = true }
+    /// never gets a name) and names waiting to be checked after the phone moved.
+    func visible() -> [Track] {
+        tracks.filter { isStable($0) && !($0.answered && $0.name == nil) }.map { t in
+            guard t.needsRecheck else { return t }
+            var u = t; u.name = nil; return u   // shown as an unknown box until its look is checked
+        }
     }
 
-    /// The describer's answer lands on its track (if the track is still there). Returns true when it did.
+    /// The describer is asked about this track now: what the box shows now is what the answer will be for.
+    mutating func markAsked(_ id: UUID) {
+        guard let i = tracks.firstIndex(where: { $0.id == id }) else { return }
+        tracks[i].asked = true
+        tracks[i].askedLook = tracks[i].lastLook
+        tracks[i].askedRect = tracks[i].rect
+    }
+
+    /// The describer's answer lands on its track, if the track is still there and still shows what was asked about.
     @discardableResult
-    mutating func setName(_ name: String?, for id: UUID) -> Bool {
-        guard let i = tracks.firstIndex(where: { $0.id == id }) else { return false }
+    mutating func land(_ name: String?, for id: UUID) -> Landing {
+        guard let i = tracks.firstIndex(where: { $0.id == id }) else { return .gone }
+        if let asked = tracks[i].askedLook, let now = tracks[i].lastLook, !asked.matches(now) {
+            forget(i)
+            return .thingChanged
+        }
+        if tracks[i].askedLook == nil, tracks[i].needsRecheck { forget(i); return .thingChanged }
         tracks[i].asked = true
         tracks[i].answered = true
         tracks[i].name = name
-        return true
+        tracks[i].look = tracks[i].askedLook ?? tracks[i].lastLook
+        tracks[i].namedRect = tracks[i].askedRect ?? tracks[i].rect
+        tracks[i].needsRecheck = false
+        return .landed
     }
+
+    /// `land` for callers that only need to know whether it landed.
+    @discardableResult
+    mutating func setName(_ name: String?, for id: UUID) -> Bool { land(name, for: id) == .landed }
 
     func track(_ id: UUID) -> Track? { tracks.first { $0.id == id } }
 }
@@ -238,6 +406,10 @@ struct TeamAskPlanner {
     /// An answer to a question asked before the last reset: the question is over (so the next may start), but
     /// it says nothing about the current things or the current pace.
     mutating func finishedStale() { inFlight = nil }
+
+    /// The phone was turned to a new view: the next question may go at once (about what is in front of it now),
+    /// not after the gap left over from an answer about the old view.
+    mutating func sceneChanged(now: TimeInterval) { nextAllowed = min(nextAllowed, now) }
 
     /// A fresh start (camera paused and resumed, mode left). A question still running keeps `inFlight` set, so a
     /// new one never runs beside it; it is cleared by `finishedStale()` when that answer lands.

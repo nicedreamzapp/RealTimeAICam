@@ -67,6 +67,10 @@ final class SpotterTeam: @unchecked Sendable {
     /// The outliner runs at most once per this many of its own frame times, so it uses about a third of the time.
     static let outlinerDuty = 3.0
     private var generation = 0
+    /// The whole frame's look on the last check, to notice the phone turning to a new view.
+    private var lastSceneLook: Look?
+    /// Whole-frame look difference over which the view counts as new (a pan or turn, not a hand in front).
+    static let sceneChange: Float = 0.18
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let store: TeachingExamples
 
@@ -186,6 +190,7 @@ final class SpotterTeam: @unchecked Sendable {
         lock.lock()
         generation += 1
         tracker.reset()
+        lastSceneLook = nil
         planner.reset()
         lock.unlock()
         DispatchQueue.main.async { [weak self] in self?.onUpdate?([]) }
@@ -250,6 +255,10 @@ final class SpotterTeam: @unchecked Sendable {
         }
         let elapsed = Self.now() - started
         let saliencyMs = elapsed * 1000
+        // One small picture of the frame: how each box looks, so a name stays only with the thing it was given to
+        // (Matt 12/22: "it's still saying it's a toilet" while pointed at a hairbrush).
+        let thumb = thumbnail(pb, orientation: orientation)
+        let sceneLook = thumb?.sceneLook
 
         lock.lock()
         guard gen == generation else { lock.unlock(); return }
@@ -272,7 +281,17 @@ final class SpotterTeam: @unchecked Sendable {
             candidates = TeamGeometry.unknownCandidates(salient: salient, spotter: spotter)
             tracker.drop { TeamGeometry.isKnown($0, spotter: spotter) }
         }
-        tracker.update(with: candidates)
+        // The phone turned to a new view: names that left are forgotten, names on screen are checked again, and the
+        // next question may go at once, about what is in front of it now.
+        var moved = false
+        if let sceneLook, let last = lastSceneLook, Look.distance(sceneLook, last) > Self.sceneChange {
+            moved = true
+            tracker.sceneChanged()
+            planner.sceneChanged(now: Self.now())
+        }
+        lastSceneLook = sceneLook
+        tracker.update(with: candidates, looks: candidates.map { thumb?.look($0) })
+        let forgotten = tracker.lastForgotten
         let tracks = tracker.tracks
         let stable = tracker.visible()
         let isStable = { [tracker] (t: UnknownTracker.Track) in tracker.isStable(t) }
@@ -286,10 +305,11 @@ final class SpotterTeam: @unchecked Sendable {
                          "too_small": r.tooSmall, "known_to_601": r.knownTo601, "too_big": r.tooBig,
                          "for_describer": r.forDescriber.count,
                          "boxes": r.forDescriber.prefix(12).map { TeamLog.box($0) }, "tracks": tracks.count,
-                         "stable": stable.count, "spotter": spotter.count])
+                         "stable": stable.count, "spotter": spotter.count, "moved": moved, "forgotten": forgotten])
         } else {
             TeamLog.log(["event": "check", "turned": turned, "salient": salient.count, "unknown": candidates.count, "tracks": tracks.count,
-                         "stable": stable.count, "spotter": spotter.count, "ms": Int(saliencyMs.rounded())])
+                         "stable": stable.count, "spotter": spotter.count, "ms": Int(saliencyMs.rounded()),
+                         "moved": moved, "forgotten": forgotten])
         }
         publish(stable, generation: gen)
 
@@ -328,7 +348,8 @@ final class SpotterTeam: @unchecked Sendable {
                 }
                 planner.finished(now: Self.now(), seconds: reply.seconds, hot: hot)
                 let name = DescriberAnswer.name(from: reply.answer)
-                let stillThere = tracker.setName(name, for: track.id)
+                let landing = tracker.land(name, for: track.id)
+                let stillThere = landing == .landed
                 let current = tracker.track(track.id)
                 let stable = tracker.visible()
                 lock.unlock()
@@ -339,7 +360,7 @@ final class SpotterTeam: @unchecked Sendable {
                 }
                 TeamLog.log(["event": "answer", "via": via, "track": String(track.id.uuidString.prefix(8)), "raw": reply.answer,
                              "name": name ?? NSNull(), "seconds": (reply.seconds * 100).rounded() / 100,
-                             "level": reply.level, "still_there": stillThere, "save_on": store.isEnabled,
+                             "level": reply.level, "still_there": stillThere, "thing_changed": landing == .thingChanged, "save_on": store.isEnabled,
                              "saved": saved ?? NSNull()])
                 if let proofFrame {
                     TeamLog.proof(frame: proofFrame, crop: crop, spotter: spotter, asked: current?.rect ?? track.rect,
@@ -366,6 +387,20 @@ final class SpotterTeam: @unchecked Sendable {
     }
 
     // MARK: - Pictures
+
+    /// The frame, turned the way the 601 sees it, as a small RGBA picture about 96 px wide (Thumb).
+    private func thumbnail(_ pb: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> Thumb? {
+        let img = oriented(pb, orientation)
+        let e = img.extent
+        guard e.width > 0, e.height > 0 else { return nil }
+        let w = 96, h = max(8, Int((CGFloat(w) * e.height / e.width).rounded()))
+        let small = img.transformed(by: CGAffineTransform(scaleX: CGFloat(w) / e.width, y: CGFloat(h) / e.height))
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        // render(toBitmap:) writes the image's top row first, matching the top-left boxes.
+        ciContext.render(small, toBitmap: &bytes, rowBytes: w * 4, bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                         format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        return Thumb(width: w, height: h, rgba: bytes)
+    }
 
     private func oriented(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation) -> CIImage {
         let img = CIImage(cvPixelBuffer: pb).oriented(o)

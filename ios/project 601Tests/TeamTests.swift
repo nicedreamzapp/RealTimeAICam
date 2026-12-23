@@ -158,14 +158,22 @@ struct UnknownTrackerTests {
         #expect(t.tracks.count == 1)             // still tracked, so it is never asked again
     }
 
+    /// A look of one flat colour (0...1 per channel).
+    private func look(_ r: Float, _ g: Float, _ b: Float) -> Look {
+        Look(values: (0 ..< Look.grid * Look.grid).flatMap { _ in [r, g, b] })
+    }
+    private var cabinet: Look { look(0.55, 0.40, 0.25) }
+
     @Test func aThingThatFlickersBackKeepsItsAnswerAndIsNotAskedAgain() {
         var t = UnknownTracker()
-        for _ in 0 ..< 3 { t.update(with: [box]) }
+        for _ in 0 ..< 3 { t.update(with: [box], looks: [cabinet]) }
+        t.markAsked(t.tracks[0].id)
         t.setName("cabinet", for: t.tracks[0].id)
         for _ in 0 ..< 5 { t.update(with: []) }                 // gone long enough to be dropped
         #expect(t.tracks.isEmpty)
         let jittered = CGRect(x: 0.42, y: 0.31, width: 0.15, height: 0.22)
-        for _ in 0 ..< 3 { t.update(with: [jittered]) }         // back, smaller box, new ID
+        let sameLook = look(0.57, 0.41, 0.27)                    // a little lighting change
+        for _ in 0 ..< 3 { t.update(with: [jittered], looks: [sameLook]) }   // back, smaller box, new ID
         let back = try! #require(t.tracks.first)
         #expect(back.name == "cabinet" && back.asked && back.answered)
         let p = TeamAskPlanner()
@@ -174,20 +182,24 @@ struct UnknownTrackerTests {
 
     @Test func anUnsureAnswerIsRememberedToo() {
         var t = UnknownTracker()
-        for _ in 0 ..< 3 { t.update(with: [box]) }
+        for _ in 0 ..< 3 { t.update(with: [box], looks: [cabinet]) }
+        t.markAsked(t.tracks[0].id)
         t.setName(nil, for: t.tracks[0].id)
         for _ in 0 ..< 5 { t.update(with: []) }
-        for _ in 0 ..< 3 { t.update(with: [box]) }
+        for _ in 0 ..< 3 { t.update(with: [box], looks: [cabinet]) }
         #expect(t.tracks.first?.answered == true && t.visible().isEmpty)
     }
 
-    @Test func anAnswerIsForgottenAfterAWhile() {
+    @Test func anAnswerIsForgottenAfterAboutFiveSeconds() {
         var t = UnknownTracker()
-        t.rememberChecks = 10
-        for _ in 0 ..< 3 { t.update(with: [box]) }
+        #expect(t.rememberSeconds == 5)
+        for i in 0 ..< 3 { t.update(with: [box], looks: [cabinet], now: Double(i) * 0.3) }
+        t.markAsked(t.tracks[0].id)
         t.setName("cabinet", for: t.tracks[0].id)
-        for _ in 0 ..< 20 { t.update(with: []) }
-        t.update(with: [box])
+        for i in 0 ..< 4 { t.update(with: [], now: 1 + Double(i) * 0.3) }   // dropped at about 1.9 s
+        #expect(t.tracks.isEmpty && t.recent.count == 1)
+        t.update(with: [], now: 7.5)
+        t.update(with: [box], looks: [cabinet], now: 7.8)
         #expect(t.tracks.first?.asked == false)
     }
 
