@@ -47,6 +47,8 @@ class SpotterTeam(
         const val SCENE_CHANGE = 0.18f
         /** The frame picture the looks are read from is this wide (Thumb). */
         const val THUMB_WIDTH = 96
+        /** Embeddings made per check, at most (the iPhone's 6). */
+        const val MAX_LOOKS_PER_CHECK = 6
         /** The describer sees the crop at this long side, like the iPhone. */
         const val CROP_LONG_SIDE = 384
 
@@ -274,7 +276,7 @@ class SpotterTeam(
         val thumb = thumbnail(upright)
         val sceneLook = thumb?.sceneLook
         val rotation = gyro.rotationRate
-        val turn = gyro.turn
+        val heading = gyro.heading
         if (!embedderTried) { embedderTried = true; embedder = LookEmbedder.load(appContext) }
         val em = embedder
 
@@ -312,13 +314,29 @@ class SpotterTeam(
             lastSceneLook = sceneLook
             // An unknown the 601 now sits on is the 601's: forget it.
             tracker.drop { TeamGeometry.isKnown(it, spotter) }
-            // Each box's look: the embedding (LookEmbedder) when it loaded, else the colour grid.
-            tracker.update(candidates, candidates.map { b -> if (em != null) em.look(upright, b) else thumb?.look(b) }, now(), turn)
+            // Each box's look: the embedding (LookEmbedder) when it loaded, else the colour grid. The embedding is
+            // made only where it is needed (a box on a named thing, on one with a question out, or where an answer
+            // just left), at most MAX_LOOKS_PER_CHECK a check, like the iPhone.
+            val tracks0 = tracker.tracks
+            var budget = MAX_LOOKS_PER_CHECK
+            val looks = candidates.map { b ->
+                if (em == null) return@map thumb?.look(b)
+                val needed = tracks0.any { (it.answered || it.asked) && TeamGeometry.iou(it.rect, b) >= tracker.matchIoU } ||
+                    tracker.hasRecentAt(b)
+                if (needed && budget > 0) { budget--; em.look(upright, b) } else null
+            }
+            tracker.update(candidates, looks, now(), heading)
             forgotten = tracker.lastForgotten
             tracks = tracker.tracks
             stable = tracker.visible()
             ask = planner.next(now(), tracks) { tracker.isStable(it) }
-            if (ask != null) { planner.began(ask.id); tracker.markAsked(ask.id, sceneLook, turn); usedDescriber = true }
+            if (ask != null) {
+                planner.began(ask.id)
+                // The look of what the describer is shown: its answer is only for that.
+                val askedLook = if (em != null) em.look(upright, ask.rect) else thumb?.look(ask.rect)
+                tracker.markAsked(ask.id, sceneLook, heading, askedLook)
+                usedDescriber = true
+            }
         }
 
         val ms = Math.round(elapsed * 1000)
@@ -387,7 +405,7 @@ class SpotterTeam(
             }
             planner.finished(now(), reply.seconds, hot)
             name = DescriberAnswer.name(reply.answer)
-            landing = tracker.land(name, track.id, lastSceneLook, gyro.turn)
+            landing = tracker.land(name, track.id, lastSceneLook, gyro.heading)
             stable = tracker.visible()
         }
         TeamLog.log("event" to "answer", "via" to via, "track" to track.id, "raw" to reply!!.answer, "name" to name,

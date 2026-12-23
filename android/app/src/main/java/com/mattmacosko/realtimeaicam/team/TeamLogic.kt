@@ -172,6 +172,25 @@ class Thumb(val width: Int, val height: Int, /** ARGB ints, row by row from the 
 }
 
 /**
+ * Where the phone points: its attitude as a unit quaternion (x, y, z, w), from Android's game rotation vector
+ * (gyro + accelerometer, no compass). The angle between two headings is how far the phone turned between them, so
+ * hand shake that comes back to where it was is not a turn. The iPhone uses CoreMotion's attitude the same way.
+ */
+class Heading(val x: Double, val y: Double, val z: Double, val w: Double) {
+    companion object {
+        /** Radians between two headings; 0 when either is missing. */
+        fun angle(a: Heading?, b: Heading?): Double {
+            if (a == null || b == null) return 0.0
+            val dot = kotlin.math.abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w).coerceAtMost(1.0)
+            return 2 * kotlin.math.acos(dot)
+        }
+
+        /** Turned [radians] about the vertical (tests). */
+        fun yaw(radians: Double) = Heading(0.0, 0.0, kotlin.math.sin(radians / 2), kotlin.math.cos(radians / 2))
+    }
+}
+
+/**
  * Keeps an ID on each unknown thing across the low-rate checks, so a thing is asked about once and its answer
  * stays on it, but only while it is the same thing: each answer keeps the look of what was named (Look), and a box
  * that now shows something else loses the name and is asked about fresh. Port of the iPhone's UnknownTracker at
@@ -201,12 +220,14 @@ class UnknownTracker {
         var needsRecheck: Boolean = false,
         /** The check it first appeared on (QUALITY asks the newest thing in the middle first). */
         var born: Int = 0,
-        /** The phone's turn so far (gyro, radians) when the name was given or last checked; a slow pan past
-         *  TeamPace.SLOW_PAN since then sends it to be checked again. */
-        var namedTurn: Double? = null,
-        /** The phone's turn and the whole frame's look when the describer was asked (a late answer is checked
-         *  against them), and whether the box was missed by a check since. */
-        var askedTurn: Double? = null,
+        /** Where the phone pointed when the name was given or last checked; turned past TeamPace.SLOW_PAN since,
+         *  the name is held back until its look checks out, and dropped after maxRecheckWaits checks without one. */
+        var namedHeading: Heading? = null,
+        /** Checks the name has waited for its look since it was sent to be checked again. */
+        var recheckWaits: Int = 0,
+        /** Where the phone pointed and the whole frame's look when the describer was asked (a late answer is
+         *  checked against them), and whether the box was missed by a check since. */
+        var askedHeading: Heading? = null,
         var askedScene: Look? = null,
         var missedSinceAsked: Boolean = false,
     )
@@ -216,18 +237,20 @@ class UnknownTracker {
 
     var matchIoU = 0.3
     /** Seen on this many checks in a row before it is a real thing (not a flicker). */
-    var stableHits = 2
+    var stableHits = 3
     /** Dropped after this many checks in a row without it. */
     var maxMisses = 3
     var smoothing = 0.5
     /** How long an answer is remembered after its thing left the frame, in seconds (a minute until 12/22). */
     var rememberSeconds = 5.0
+    /** Checks a name may wait for its look after a turn or a big move before it is dropped (the iPhone's 3). */
+    var maxRecheckWaits = 3
 
     private val list = ArrayList<Track>()
     /** A copy of the tracks now. */
     val tracks: List<Track> get() = list.map { it.copy() }
 
-    private data class Recent(val rect: Box, val name: String?, val look: Look, val time: Double, val turn: Double?)
+    private data class Recent(val rect: Box, val name: String?, val look: Look, val time: Double, val heading: Heading?)
     private val recent = ArrayList<Recent>()
     val recentCount: Int get() = recent.size
     /** Names taken off boxes on the last update because the thing under them changed (for the team log). */
@@ -237,37 +260,32 @@ class UnknownTracker {
 
     fun reset() { list.clear(); recent.clear(); checkCount = 0; lastForgotten = 0 }
 
-    private fun knownAnswer(b: Box, look: Look?): Triple<Boolean, String?, Look?> {
+    private fun knownAnswer(b: Box, look: Look?, heading: Heading?): Triple<Boolean, String?, Look?> {
         if (look == null) return Triple(false, null, null)
         list.firstOrNull { it.answered && !it.needsRecheck && samePlace(it.rect, b) && (it.look?.matches(look) ?: false) }
             ?.let { return Triple(true, it.name, it.look) }
-        recent.lastOrNull { samePlace(it.rect, b) && it.look.matches(look) }?.let { return Triple(true, it.name, it.look) }
-        // (Answers that left more than a slow pan ago were already dropped from `recent` in update.)
+        // An answer that just left is reused only facing the same way (not for a look-alike across the room).
+        recent.lastOrNull { samePlace(it.rect, b) && it.look.matches(look) && Heading.angle(it.heading, heading) <= TeamPace.SLOW_PAN }
+            ?.let { return Triple(true, it.name, it.look) }
         return Triple(false, null, null)
     }
 
     private fun forget(t: Track) {
         t.asked = false; t.answered = false; t.name = null; t.look = null; t.namedRect = null
         t.askedLook = null; t.askedRect = null; t.needsRecheck = false
-        t.namedTurn = null; t.askedTurn = null; t.askedScene = null; t.missedSinceAsked = false
+        t.namedHeading = null; t.recheckWaits = 0; t.askedHeading = null; t.askedScene = null; t.missedSinceAsked = false
         lastForgotten += 1
     }
 
     /**
      * One check's unknown boxes and, in the same order, how each looks (null when it could not be read). [now] is
      * the check's real time in seconds (the team passes its clock; tests without one get a third of a second a
-     * check). [turn] is how far the phone has turned in all since the camera opened (gyro, radians), null without a
-     * gyro. Returns the tracks after the update.
+     * check). [heading] is where the phone points now (null without a rotation sensor). Returns the tracks after.
      */
-    fun update(boxes: List<Box>, looks: List<Look?> = emptyList(), now: Double? = null, turn: Double? = null): List<Track> {
+    fun update(boxes: List<Box>, looks: List<Look?> = emptyList(), now: Double? = null, heading: Heading? = null): List<Track> {
         checkCount += 1
         lastForgotten = 0
         val time = now ?: (checkCount / 3.0)
-        // A slow pan (no single quick turn, no big frame change) past SLOW_PAN since a name was given: check it again.
-        if (turn != null) for (t in list) {
-            val at = t.namedTurn
-            if (t.answered && at != null && turn - at > TeamPace.SLOW_PAN) t.needsRecheck = true
-        }
         val unmatched = boxes.mapIndexed { i, b -> b to looks.getOrNull(i) }.toMutableList()
         for (t in list) {
             var bestIndex = -1
@@ -284,11 +302,7 @@ class UnknownTracker {
                 t.misses = 0
                 t.lastLook = look
                 if (t.hits >= stableHits) t.confirmed = true
-                if (t.answered) {
-                    val wasChecking = t.needsRecheck
-                    recheck(t, b, look)
-                    if (wasChecking && t.answered) t.namedTurn = turn   // checked and kept: the pan counts from here
-                }
+                if (t.answered) recheck(t, b, look, heading)
             } else {
                 t.misses += 1
                 t.hits = 0
@@ -297,33 +311,47 @@ class UnknownTracker {
         }
         for (t in list) {
             val look = t.look
-            if (t.misses > maxMisses && t.answered && !t.needsRecheck && look != null) recent.add(Recent(t.rect, t.name, look, time, t.namedTurn ?: turn))
+            if (t.misses > maxMisses && t.answered && !t.needsRecheck && look != null) recent.add(Recent(t.rect, t.name, look, time, t.namedHeading ?: heading))
         }
-        recent.removeAll { time - it.time > rememberSeconds || (turn != null && it.turn != null && turn - it.turn > TeamPace.SLOW_PAN) }
+        recent.removeAll { time - it.time > rememberSeconds }
         list.removeAll { it.misses > maxMisses }
         for ((b, look) in unmatched) {
             val t = Track(id = nextId.getAndDecrement(), rect = b, hits = 1, misses = 0, confirmed = stableHits <= 1)
             t.lastLook = look
             t.born = checkCount
-            val (found, name, knownLook) = knownAnswer(b, look)
-            if (found) { t.asked = true; t.answered = true; t.name = name; t.look = knownLook; t.namedRect = b; t.namedTurn = turn }
+            val (found, name, knownLook) = knownAnswer(b, look, heading)
+            if (found) { t.asked = true; t.answered = true; t.name = name; t.look = knownLook; t.namedRect = b; t.namedHeading = heading }
             list.add(t)
         }
         return tracks
     }
 
-    /** A named track was seen again: keep its name only if it is still the same thing. */
-    private fun recheck(t: Track, box: Box, look: Look?) {
-        val named = t.look
-        if (named != null && look != null) {
-            if (named.matches(look)) t.needsRecheck = false else forget(t)
+    /**
+     * A named track was seen again: keep its name only if it is still the same thing (the iPhone's recheck at
+     * a8d4d45). With a look: it must match the named look, else the name goes; a match re-anchors the check.
+     * Without one: a turn past SLOW_PAN or a big move holds the name back, and it goes after maxRecheckWaits checks.
+     */
+    private fun recheck(t: Track, box: Box, look: Look?, heading: Heading?) {
+        if (Heading.angle(t.namedHeading, heading) > TeamPace.SLOW_PAN) t.needsRecheck = true
+        if (look != null) {
+            val named = t.look
+            if (named == null || !named.matches(look)) { forget(t); return }
+            t.needsRecheck = false
+            t.recheckWaits = 0
+            t.namedHeading = heading ?: t.namedHeading
+            t.namedRect = box
             return
         }
-        // Nothing to compare: after the phone moved, or once the box moved far from where it was named, the name
-        // can't be trusted.
-        val far = t.namedRect?.let { movedFar(it, box) } ?: false
-        if (t.needsRecheck || far) forget(t)
+        val at = t.namedRect
+        if (at != null && movedFar(at, box)) t.needsRecheck = true
+        if (t.needsRecheck) {
+            t.recheckWaits += 1
+            if (t.recheckWaits > maxRecheckWaits) forget(t)
+        }
     }
+
+    /** Whether an answer that just left sits at [b] (so a new box there needs its look made). */
+    fun hasRecentAt(b: Box): Boolean = recent.any { samePlace(it.rect, b) }
 
     /** The phone was turned to a new view: answers for things that left are forgotten, names on screen checked again. */
     fun sceneChanged() {
@@ -346,13 +374,14 @@ class UnknownTracker {
      * The describer is asked about this track now: what the box shows now is what the answer will be for. [scene]
      * and [turn] are the whole frame's look and the phone's turn now, so a late answer can tell the view drifted.
      */
-    fun markAsked(id: Long, scene: Look? = null, turn: Double? = null) {
+    fun markAsked(id: Long, scene: Look? = null, heading: Heading? = null, look: Look? = null) {
         val t = list.firstOrNull { it.id == id } ?: return
         t.asked = true
+        if (look != null) t.lastLook = look
         t.askedLook = t.lastLook
         t.askedRect = t.rect
         t.askedScene = scene
-        t.askedTurn = turn
+        t.askedHeading = heading
         t.missedSinceAsked = false
     }
 
@@ -361,13 +390,14 @@ class UnknownTracker {
      * Not used (asked again) when the box was missed by a check since the crop was sent, the view drifted since
      * (whole-frame look past TeamPace.DRIFT or a turn past SLOW_PAN), or the thing in the box looks different now.
      */
-    fun land(name: String?, id: Long, scene: Look? = null, turn: Double? = null): Landing {
+    fun land(name: String?, id: Long, scene: Look? = null, heading: Heading? = null): Landing {
         val t = list.firstOrNull { it.id == id } ?: return Landing.GONE
         val asked = t.askedLook; val now = t.lastLook
-        val askedScene = t.askedScene; val askedTurn = t.askedTurn
+        val askedScene = t.askedScene; val askedRect = t.askedRect
         val drifted = (askedScene != null && scene != null && Look.distance(askedScene, scene) > TeamPace.DRIFT) ||
-            (askedTurn != null && turn != null && turn - askedTurn > TeamPace.SLOW_PAN)
-        if (t.missedSinceAsked || drifted) { forget(t); return Landing.THING_CHANGED }
+            Heading.angle(t.askedHeading, heading) > TeamPace.SLOW_PAN
+        val jumped = askedRect != null && movedFar(askedRect, t.rect)
+        if (t.missedSinceAsked || drifted || jumped) { forget(t); return Landing.THING_CHANGED }
         if (asked != null && now != null && !asked.matches(now)) { forget(t); return Landing.THING_CHANGED }
         if (asked == null && t.needsRecheck) { forget(t); return Landing.THING_CHANGED }
         t.asked = true
@@ -375,7 +405,8 @@ class UnknownTracker {
         t.name = name
         t.look = t.askedLook ?: t.lastLook
         t.namedRect = t.askedRect ?: t.rect
-        t.namedTurn = t.askedTurn ?: turn
+        t.namedHeading = t.askedHeading ?: heading
+        t.recheckWaits = 0
         t.needsRecheck = false
         return Landing.LANDED
     }
@@ -415,8 +446,9 @@ object TeamPace {
     const val QUALITY_OUTLINER_DUTY = 2.0
     const val OUTLINER_DUTY = 3.0
     /**
-     * A slow pan: the phone turned this far in all (radians, about 17 degrees) since a name was given, though no
-     * single moment was a quick turn and the frame never changed 0.18 at once. The name is checked again (12/23 review).
+     * A slow pan: the phone points this far (radians, about 17 degrees, the iPhone's maxTurn) from where it pointed
+     * when a name was given, though no single moment was a quick turn and the frame never changed 0.18 at once.
+     * The name is checked again (12/23 review); a late answer from before such a turn is not used.
      */
     const val SLOW_PAN = 0.30
     /** A late answer is not used when the whole frame's look moved this much since its crop was sent. */
@@ -435,9 +467,9 @@ object TeamPace {
         return if (isCool(thermal)) QUALITY_COOL_GAP else QUALITY_WARM_GAP
     }
 
-    /** Checks a thing must be seen before it is asked: 2 at every level, no one-check shortcut (12/23 review). */
-    @Suppress("UNUSED_PARAMETER")
-    fun stableHits(level: PhoneLevel) = 2
+    /** Checks a thing must be seen before it is asked: 2 at QUALITY anywhere in the frame (no one-check shortcut in the
+     *  middle, 12/23 review), 3 at FAST, the iPhone's numbers. */
+    fun stableHits(level: PhoneLevel) = if (level == PhoneLevel.QUALITY) 2 else 3
 
     fun checkInterval(level: PhoneLevel, outlinerSeconds: Double?, thermal: Thermal): Double {
         val quick = level == PhoneLevel.QUALITY && isCool(thermal)

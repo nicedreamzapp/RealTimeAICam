@@ -92,8 +92,7 @@ class UnknownTrackerTest {
 
     @Test fun aFlickerIsNotStable() {
         val t = UnknownTracker()
-        assertEquals(2, t.stableHits)   // 2 at every level (12/23 review)
-        t.update(listOf(box))
+        t.update(listOf(box)); t.update(listOf(box))
         assertFalse(t.isStable(t.tracks[0]))
         t.update(listOf(box))
         assertTrue(t.isStable(t.tracks[0]))
@@ -277,7 +276,7 @@ class TeamStickyNameTest {
         assertEquals("toilet", t.visible().first().name)
 
         t.sceneChanged()
-        t.update(listOf(middle), listOf(null))
+        repeat(4) { t.update(listOf(middle), listOf(null)) }   // nothing to check it against: asked again
         assertTrue(t.tracks.first().name == null && !t.tracks.first().asked)
     }
 
@@ -287,7 +286,7 @@ class TeamStickyNameTest {
         t.setName("toilet", t.tracks[0].id)
         t.update(listOf(middle.offsetBy(0.02, 0.0)))
         assertEquals("toilet", t.tracks[0].name)
-        for (i in 1..12) t.update(listOf(middle.offsetBy(0.02 * i + 0.02, 0.0)))
+        for (i in 1..20) t.update(listOf(middle.offsetBy(0.02 * i + 0.02, 0.0)))
         assertNull(t.tracks[0].name)
     }
 
@@ -350,8 +349,9 @@ class TeamPaceTest {
         assertEquals(1.0 / 3, TeamPace.checkInterval(PhoneLevel.FAST, null, Thermal.NOMINAL), 1e-9)
     }
 
-    @Test fun everyLevelNeedsTwoChecksEvenInTheMiddle() {
-        for (l in PhoneLevel.entries) assertEquals(2, TeamPace.stableHits(l))
+    @Test fun qualityNeedsTwoChecksEvenInTheMiddleFastThree() {
+        assertEquals(2, TeamPace.stableHits(PhoneLevel.QUALITY))
+        assertEquals(3, TeamPace.stableHits(PhoneLevel.FAST))
         val t = UnknownTracker().apply { stableHits = TeamPace.stableHits(PhoneLevel.QUALITY) }
         val middle = Box(0.4, 0.4, 0.2, 0.2)
         t.update(listOf(middle))
@@ -549,74 +549,107 @@ class DescriberAnswerTest {
     }
 }
 
-/** 12/23 review: slow pans, late answers, embedded looks. */
+/** 12/23 review: slow pans, late answers, embedded looks. Ported from the iPhone's a8d4d45 tests where they exist. */
 class TeamReviewFixTest {
     private val middle = Box(0.35, 0.35, 0.3, 0.3)
     private val toilet = flatLook(0.92f, 0.92f, 0.90f)
+    private val h0 = Heading(0.0, 0.0, 0.0, 1.0)
 
-    private fun named(turn: Double? = 0.0): Pair<UnknownTracker, Long> {
+    @Test fun aSlowPanStopsAnAnswerBeingReusedForATwinAcrossTheRoom() {
         val t = UnknownTracker()
-        repeat(2) { t.update(listOf(middle), listOf(toilet), it * 0.2, turn) }
-        val id = t.tracks[0].id
-        t.markAsked(id, toilet, turn)
-        assertEquals(UnknownTracker.Landing.LANDED, t.land("toilet", id, toilet, turn))
-        return t to id
+        val h30 = Heading(0.0, kotlin.math.sin(0.26), 0.0, kotlin.math.cos(0.26))
+        val panel = flatLook(0.80f, 0.80f, 0.78f)
+        repeat(3) { t.update(listOf(middle), listOf(panel), heading = h0) }
+        t.markAsked(t.tracks[0].id, heading = h0)
+        assertEquals(UnknownTracker.Landing.LANDED, t.land("ceiling panel", t.tracks[0].id, heading = h0))
+        repeat(5) { t.update(emptyList(), heading = h0) }
+        repeat(3) { t.update(listOf(middle), listOf(panel), heading = h30) }
+        assertFalse(t.tracks.first().asked)
+        assertTrue(Heading.angle(h0, h30) > 0.5)
     }
 
-    @Test fun aSlowPanOfAbout17DegreesSendsANameToBeCheckedAgain() {
-        assertEquals(0.30, TeamPace.SLOW_PAN, 0.0)
-        val (t, id) = named(0.0)
-        t.update(listOf(middle), listOf(null), 1.0, 0.2)       // 11 degrees: kept
-        assertEquals("toilet", t.track(id)?.name)
-        t.update(listOf(middle), listOf(null), 1.2, 0.35)      // 20 degrees, nothing to check it against: asked again
-        assertNull(t.track(id)?.name)
-        assertFalse(t.track(id)!!.asked)
+    @Test fun aNameWithNoLookIsDroppedAfterTheRoomTurnsAround() {
+        val t = UnknownTracker()
+        val h20 = Heading(0.0, kotlin.math.sin(0.18), 0.0, kotlin.math.cos(0.18))   // about 20 degrees
+        repeat(3) { t.update(listOf(middle), heading = h0) }
+        t.setName("toilet", t.tracks[0].id)
+        t.update(listOf(middle), heading = h0)
+        assertEquals("toilet", t.visible().first().name)
+        t.update(listOf(middle), heading = h20)
+        assertNull(t.visible().first().name)                    // held back until a look checks it
+        repeat(3) { t.update(listOf(middle), heading = h20) }
+        assertTrue(t.tracks[0].name == null && !t.tracks[0].asked)
     }
 
     @Test fun aSlowPanKeepsTheNameWhenTheThingStillLooksTheSame() {
-        val (t, id) = named(0.0)
-        t.update(listOf(middle), listOf(flatLook(0.90f, 0.91f, 0.88f)), 1.0, 0.35)
-        assertEquals("toilet", t.track(id)?.name)
-        t.update(listOf(middle), listOf(null), 1.2, 0.5)       // the pan counts from the last check
-        assertEquals("toilet", t.track(id)?.name)
-    }
-
-    @Test fun aRememberedAnswerIsDroppedAfterASlowPan() {
-        val (t, _) = named(0.0)
-        repeat(5) { t.update(emptyList(), now = 1.0 + it * 0.2, turn = 0.1) }
-        assertEquals(1, t.recentCount)
-        t.update(emptyList(), now = 2.2, turn = 0.45)
-        assertEquals(0, t.recentCount)
-    }
-
-    @Test fun aLateAnswerIsDroppedWhenTheBoxWasMissedSinceTheCropWasSent() {
         val t = UnknownTracker()
-        repeat(2) { t.update(listOf(middle), listOf(toilet)) }
+        val h20 = Heading.yaw(0.35)
+        repeat(3) { t.update(listOf(middle), listOf(toilet), heading = h0) }
         val id = t.tracks[0].id
-        t.markAsked(id)
-        t.update(emptyList())                                  // missed one check while the describer thought
-        t.update(listOf(middle), listOf(toilet))               // back, same look
+        t.markAsked(id, heading = h0)
+        t.land("toilet", id, heading = h0)
+        t.update(listOf(middle), listOf(flatLook(0.90f, 0.91f, 0.88f)), heading = h20)
+        assertEquals("toilet", t.track(id)?.name)
+        repeat(4) { t.update(listOf(middle), listOf(null), heading = h20) }   // re-anchored at the new heading
+        assertEquals("toilet", t.track(id)?.name)
+    }
+
+    @Test fun handShakeThatComesBackIsNotATurn() {
+        assertEquals(0.0, Heading.angle(Heading.yaw(0.2), Heading.yaw(0.2)), 1e-9)
+        assertEquals(0.35, Heading.angle(h0, Heading.yaw(0.35)), 1e-9)
+        assertEquals(0.0, Heading.angle(null, h0), 0.0)
+    }
+
+    @Test fun anAnswerForAThingThatMissedACheckOrWasTurnedAwayFromIsNotUsed() {
+        val t = UnknownTracker()
+        repeat(3) { t.update(listOf(middle), listOf(toilet)) }
+        val id = t.tracks[0].id
+        t.markAsked(id, look = toilet)
+        t.update(emptyList())
+        t.update(listOf(middle), listOf(null))
         assertEquals(UnknownTracker.Landing.THING_CHANGED, t.land("toilet", id))
-        assertFalse(t.track(id)!!.asked)
+
+        val u = UnknownTracker()
+        val h40 = Heading(0.0, kotlin.math.sin(0.35), 0.0, kotlin.math.cos(0.35))
+        repeat(3) { u.update(listOf(middle), listOf(toilet), heading = h0) }
+        u.markAsked(u.tracks[0].id, look = toilet, heading = h0)
+        assertEquals(UnknownTracker.Landing.THING_CHANGED, u.land("toilet", u.tracks[0].id, heading = h40))
     }
 
-    @Test fun aLateAnswerIsDroppedWhenTheViewDrifted() {
+    @Test fun aLateAnswerIsNotUsedWhenTheBoxJumpedOrTheViewDrifted() {
         val t = UnknownTracker()
-        repeat(2) { t.update(listOf(middle), listOf(toilet)) }
+        t.smoothing = 0.0
+        repeat(3) { t.update(listOf(middle), listOf(toilet)) }
         val id = t.tracks[0].id
-        val scene = flatLook(0.5f, 0.5f, 0.5f)
-        t.markAsked(id, scene, 1.0)
-        assertEquals(UnknownTracker.Landing.THING_CHANGED, t.land("toilet", id, flatLook(0.85f, 0.5f, 0.5f), 1.0))
-        val u = UnknownTracker()
-        repeat(2) { u.update(listOf(middle), listOf(toilet)) }
-        val id2 = u.tracks[0].id
-        u.markAsked(id2, scene, 1.0)
-        assertEquals(UnknownTracker.Landing.THING_CHANGED, u.land("toilet", id2, scene, 1.35))   // turned 20 degrees
+        t.markAsked(id, look = toilet)
+        t.update(listOf(Box(0.38, 0.35, 0.3, 0.3)), listOf(toilet))   // a small move: still used
+        assertEquals(UnknownTracker.Landing.LANDED, t.land("toilet", id))
+        val j = UnknownTracker()
+        j.smoothing = 0.0
+        repeat(3) { j.update(listOf(middle), listOf(toilet)) }
+        val jid = j.tracks[0].id
+        j.markAsked(jid, look = toilet)
+        j.update(listOf(Box(0.33, 0.33, 0.48, 0.48)), listOf(toilet))  // grew 2.6 times: jumped
+        assertEquals(UnknownTracker.Landing.THING_CHANGED, j.land("toilet", jid))
+
         val v = UnknownTracker()
-        repeat(2) { v.update(listOf(middle), listOf(toilet)) }
-        val id3 = v.tracks[0].id
-        v.markAsked(id3, scene, 1.0)
-        assertEquals(UnknownTracker.Landing.LANDED, v.land("toilet", id3, flatLook(0.53f, 0.5f, 0.5f), 1.1))   // steady: used
+        repeat(3) { v.update(listOf(middle), listOf(toilet)) }
+        val scene = flatLook(0.5f, 0.5f, 0.5f)
+        v.markAsked(v.tracks[0].id, scene)
+        assertEquals(UnknownTracker.Landing.THING_CHANGED, v.land("toilet", v.tracks[0].id, flatLook(0.85f, 0.5f, 0.5f)))
+        val w = UnknownTracker()
+        repeat(3) { w.update(listOf(middle), listOf(toilet)) }
+        w.markAsked(w.tracks[0].id, scene)
+        assertEquals(UnknownTracker.Landing.LANDED, w.land("toilet", w.tracks[0].id, flatLook(0.53f, 0.5f, 0.5f)))
+    }
+
+    @Test fun onlyBoxesOnAnAnswerOrWhereOneJustLeftWantALook() {
+        val t = UnknownTracker()
+        repeat(3) { t.update(listOf(middle), listOf(toilet)) }
+        t.markAsked(t.tracks[0].id); t.land("toilet", t.tracks[0].id)
+        repeat(5) { t.update(emptyList()) }
+        assertTrue(t.hasRecentAt(middle))
+        assertFalse(t.hasRecentAt(Box(0.0, 0.0, 0.15, 0.15)))
     }
 
     @Test fun embeddedLooksUseCosineDistance() {
