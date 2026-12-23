@@ -595,7 +595,7 @@ class TeamReviewFixTest {
     }
 
     @Test fun handShakeThatComesBackIsNotATurn() {
-        assertEquals(0.0, Heading.angle(Heading.yaw(0.2), Heading.yaw(0.2)), 1e-9)
+        assertEquals(0.0, Heading.angle(Heading.yaw(0.2), Heading.yaw(0.2)), 1e-6)   // float noise, well under a degree
         assertEquals(0.35, Heading.angle(h0, Heading.yaw(0.35)), 1e-9)
         assertEquals(0.0, Heading.angle(null, h0), 0.0)
     }

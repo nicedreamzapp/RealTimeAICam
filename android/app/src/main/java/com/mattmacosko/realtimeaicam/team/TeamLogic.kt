@@ -223,6 +223,9 @@ class UnknownTracker {
         /** Where the phone pointed when the name was given or last checked; turned past TeamPace.SLOW_PAN since,
          *  the name is held back until its look checks out, and dropped after maxRecheckWaits checks without one. */
         var namedHeading: Heading? = null,
+        /** Where the phone pointed on the last check this box was seen (so a name given without a heading of its
+         *  own still knows where it was given, the iPhone's lastHeading). */
+        var lastHeading: Heading? = null,
         /** Checks the name has waited for its look since it was sent to be checked again. */
         var recheckWaits: Int = 0,
         /** Where the phone pointed and the whole frame's look when the describer was asked (a late answer is
@@ -262,7 +265,10 @@ class UnknownTracker {
 
     private fun knownAnswer(b: Box, look: Look?, heading: Heading?): Triple<Boolean, String?, Look?> {
         if (look == null) return Triple(false, null, null)
-        list.firstOrNull { it.answered && !it.needsRecheck && samePlace(it.rect, b) && (it.look?.matches(look) ?: false) }
+        list.firstOrNull {
+            it.answered && !it.needsRecheck && samePlace(it.rect, b) && (it.look?.matches(look) ?: false) &&
+                Heading.angle(it.namedHeading, heading) <= TeamPace.SLOW_PAN
+        }
             ?.let { return Triple(true, it.name, it.look) }
         // An answer that just left is reused only facing the same way (not for a look-alike across the room).
         recent.lastOrNull { samePlace(it.rect, b) && it.look.matches(look) && Heading.angle(it.heading, heading) <= TeamPace.SLOW_PAN }
@@ -301,6 +307,7 @@ class UnknownTracker {
                 t.hits += 1
                 t.misses = 0
                 t.lastLook = look
+                t.lastHeading = heading ?: t.lastHeading
                 if (t.hits >= stableHits) t.confirmed = true
                 if (t.answered) recheck(t, b, look, heading)
             } else {
@@ -318,6 +325,7 @@ class UnknownTracker {
         for ((b, look) in unmatched) {
             val t = Track(id = nextId.getAndDecrement(), rect = b, hits = 1, misses = 0, confirmed = stableHits <= 1)
             t.lastLook = look
+            t.lastHeading = heading
             t.born = checkCount
             val (found, name, knownLook) = knownAnswer(b, look, heading)
             if (found) { t.asked = true; t.answered = true; t.name = name; t.look = knownLook; t.namedRect = b; t.namedHeading = heading }
@@ -381,7 +389,7 @@ class UnknownTracker {
         t.askedLook = t.lastLook
         t.askedRect = t.rect
         t.askedScene = scene
-        t.askedHeading = heading
+        t.askedHeading = heading ?: t.lastHeading
         t.missedSinceAsked = false
     }
 
@@ -405,7 +413,7 @@ class UnknownTracker {
         t.name = name
         t.look = t.askedLook ?: t.lastLook
         t.namedRect = t.askedRect ?: t.rect
-        t.namedHeading = t.askedHeading ?: heading
+        t.namedHeading = t.askedHeading ?: t.lastHeading ?: heading
         t.recheckWaits = 0
         t.needsRecheck = false
         return Landing.LANDED
