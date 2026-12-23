@@ -109,6 +109,7 @@
     <string name="e_guide_show_license">mostrar la licencia</string>
     <string name="e_guide_credit_llama">Motor en el teléfono: llama.cpp de ggml-org (MIT)</string>
     <string name="e_guide_credit_yolo">Detección de objetos: YOLOv8 de Ultralytics (AGPL-3.0), entrenado con Open Images V7 de Google (CC BY 4.0)</string>
+    <string name="e_guide_credit_yoloe">En los teléfonos lo bastante rápidos, Detección de objetos también usa YOLOE-26s sin indicaciones de Ultralytics (AGPL-3.0) para delinear las cosas, descargado una vez de nuestro propio servidor; Nice Dreamz lo convirtió a TFLite, los pesos no cambian.</string>
     <string name="e_level_sharp">Nítido</string>
     <string name="e_level_clear">Claro</string>
     <string name="e_level_balanced">Equilibrado</string>

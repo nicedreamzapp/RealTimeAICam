@@ -109,6 +109,7 @@
     <string name="e_guide_show_license">Show the license</string>
     <string name="e_guide_credit_llama">On-device engine: llama.cpp by ggml-org (MIT)</string>
     <string name="e_guide_credit_yolo">Object Detection: YOLOv8 by Ultralytics (AGPL-3.0), trained on Open Images V7 by Google (CC BY 4.0)</string>
+    <string name="e_guide_credit_yoloe">On phones fast enough, Object Detection also uses YOLOE-26s prompt-free by Ultralytics (AGPL-3.0) to outline things, downloaded once from our own server; Nice Dreamz converted it to TFLite, the weights are otherwise unchanged.</string>
     <string name="e_level_sharp">Sharp</string>
     <string name="e_level_clear">Clear</string>
     <string name="e_level_balanced">Balanced</string>

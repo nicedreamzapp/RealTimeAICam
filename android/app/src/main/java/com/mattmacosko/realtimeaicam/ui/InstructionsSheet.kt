@@ -299,6 +299,7 @@ fun InstructionsSheet(visible: Boolean, onDismiss: () -> Unit) {
                 LicenseText(stringResource(R.string.e_guide_read_license), "licenses/LFM-Open-License-v1.0.txt")
                 BodyLine(stringResource(R.string.e_guide_credit_llama), secondary = true)
                 BodyLine(stringResource(R.string.e_guide_credit_yolo), secondary = true)
+                BodyLine(stringResource(R.string.e_guide_credit_yoloe), secondary = true)
 
                 Spacer(Modifier.height(24.dp))
             }
