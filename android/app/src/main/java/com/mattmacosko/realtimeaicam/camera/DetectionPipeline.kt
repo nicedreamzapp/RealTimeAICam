@@ -131,6 +131,28 @@ class DetectionPipeline(
 
     private fun currentTeam(): SpotterTeam? = synchronized(teamLock) { team }
 
+    /** Object Detection is open: a team may be made. Cleared before stopTeam(), so a frame still in flight can't
+     *  build a new team nobody stops (12/23 review). */
+    @Volatile private var teamAllowed = false
+
+    /**
+     * Whether a vision model is on the phone, looked up on a background thread and cached (12/23 review: the lookup
+     * can copy about 735 MB out of the APK the first time; on the camera thread that was an ANR). Null until known.
+     */
+    @Volatile private var modelOnPhone: Boolean? = null
+    @Volatile private var modelCheckedAt = 0L
+    private val modelChecking = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun refreshModelOnPhone(now: Long) {
+        if (modelOnPhone != null && now - modelCheckedAt < 60_000) return
+        if (!modelChecking.compareAndSet(false, true)) return
+        Thread({
+            try { modelOnPhone = SpotterTeam.modelOnPhone(appContext) } finally {
+                modelCheckedAt = SystemClock.elapsedRealtime(); modelChecking.set(false)
+            }
+        }, "team-model-check").apply { priority = Thread.MIN_PRIORITY }.start()
+    }
+
     /**
      * The team for this frame, made or let go as the vision model and object-name language allow (checked every
      * few seconds, not every frame). Null = spotter only, exactly as before.
@@ -140,7 +162,10 @@ class DetectionPipeline(
         synchronized(teamLock) { if (now - teamCheckedAt < 3000) return team; teamCheckedAt = now }
         // How much the team does on this phone (PhoneLevels): the self-test's pick, stepped down live when hot or
         // slow. The self-test itself runs the first time Object Detection could use the team, not at app launch.
-        val available = SpotterTeam.isAvailable(appContext, com.mattmacosko.realtimeaicam.translation.YourLanguage.active(appContext))
+        if (!teamAllowed) return null
+        refreshModelOnPhone(now)
+        val available = modelOnPhone == true &&
+            SpotterTeam.namesInEnglish(com.mattmacosko.realtimeaicam.translation.YourLanguage.active(appContext))
         if (available) PhoneSelfTest.startIfNeeded(appContext, config)
         val level = PhoneLevels.level
         val wanted = level != PhoneLevel.BASIC && available
@@ -148,7 +173,7 @@ class DetectionPipeline(
         val current: SpotterTeam?
         synchronized(teamLock) {
             if (level != teamLevel) { TeamLog.log("event" to "team_level", "level" to level.raw); teamLevel = level }
-            if (wanted && team == null) {
+            if (wanted && team == null && teamAllowed) {
                 team = SpotterTeam(appContext, ::thermal).also { it.onUpdate = ::teamUpdated }
             } else if (!wanted && team != null) {
                 old = team
@@ -267,6 +292,7 @@ class DetectionPipeline(
 
     /** Binds preview + analysis to [lifecycleOwner], rendering into [previewView]. */
     fun start(lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
+        teamAllowed = true
         loadModel()
         prepareNames()
         _zoomRatio.value = 1f
@@ -366,6 +392,7 @@ class DetectionPipeline(
         _isFrontCamera.value = false
         _isUltraWide.value = false
         tracker.reset()
+        teamAllowed = false
         stopTeam()
         _uiState.update { it.copy(detections = emptyList()) }
     }
@@ -393,6 +420,9 @@ class DetectionPipeline(
     private fun analyze(image: ImageProxy) {
         image.use {
             val detector = detector ?: return
+            // The phone self-test is timing the 601 on its photo for a moment: skip this frame so it times the
+            // phone, not the phone shared with the camera (12/23 review).
+            if (PhoneSelfTest.timingSpotter) return
             val rotation = image.imageInfo.rotationDegrees
 
             // RGBA_8888 output format -> toBitmap() is a cheap buffer copy.

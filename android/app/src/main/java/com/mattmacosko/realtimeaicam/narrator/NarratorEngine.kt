@@ -199,6 +199,9 @@ class NarratorEngine private constructor(private val appContext: Context) {
     @Volatile var lastTotalMs = 0.0
         private set
 
+    /** The last pass threw (not just an empty answer). */
+    @Volatile private var lastPassFailed = false
+
     /** What the team's describer said about one crop, how long the model took, and which level answered. */
     data class Named(val answer: String, val seconds: Double, val level: String)
 
@@ -215,7 +218,9 @@ class NarratorEngine private constructor(private val appContext: Context) {
         if (stopRequested) return null
         val started = System.nanoTime()
         val text = describeOnce(crop, question, system, 10)
-        if (text.isBlank()) return null
+        // Only a real failure is null (the team backs off). A blank answer is an answer: it stays quiet and the
+        // team moves on, like the iPhone's nameObject (12/23 review).
+        if (lastPassFailed) return null
         val seconds = if (lastTotalMs > 0) lastTotalMs / 1000 else (System.nanoTime() - started) / 1e9
         return Named(text, seconds, loadedLevel?.key ?: "?")
     }
@@ -223,6 +228,7 @@ class NarratorEngine private constructor(private val appContext: Context) {
     private fun describeOnce(photo: File, question: String, system: String, maxTokens: Int = MAX_TOKENS): String {
         lastHitTokenLimit = false
         lastTotalMs = 0.0
+        lastPassFailed = false
         answering++
         return try {
             NarratorNative.nativeDescribe(
@@ -241,6 +247,7 @@ class NarratorEngine private constructor(private val appContext: Context) {
             }
         } catch (t: Throwable) {
             Log.e(TAG, "describe failed", t)
+            lastPassFailed = true
             ""
         } finally {
             answering--

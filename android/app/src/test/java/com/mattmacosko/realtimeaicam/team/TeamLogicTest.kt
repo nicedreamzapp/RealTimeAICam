@@ -669,3 +669,77 @@ class TeamReviewFixTest {
         for (i in x.indices) assertEquals(x[i], dark[i], 1e-4f)
     }
 }
+
+/** The final review's must-fixes that are plain logic (12/23). */
+class TeamFinalReviewTest {
+    private val middle = Box(0.35, 0.35, 0.3, 0.3)
+    private val toilet = flatLook(0.92f, 0.92f, 0.90f)
+
+    @Test fun oneDownloadCallbackPerOwnerAndNoneAfterItStops() {
+        val c = ReadyCallbacks()
+        val team = Any(); val selfTest = Any()
+        var calls = 0
+        repeat(1200) { c.put(team) { calls++ } }          // asked every 3 s for an hour
+        c.put(selfTest) { calls += 10 }
+        assertEquals(2, c.size())
+        c.remove(team)                                     // the team stopped
+        c.drain().forEach { it() }
+        assertEquals(10, calls)
+        assertEquals(0, c.size())
+    }
+
+    @Test fun aQuestionThatCouldNotGoOutIsAskedAgainAfterTheBackOff() {
+        val t = UnknownTracker()
+        repeat(3) { t.update(listOf(middle), listOf(toilet)) }
+        val p = TeamAskPlanner()
+        val first = p.next(0.0, t.tracks) { t.isStable(it) }!!
+        p.began(first.id); t.markAsked(first.id)
+        // The crop couldn't be written (or the describer failed): not stuck as asked forever.
+        t.unask(first.id); p.failed(0.0)
+        assertNull(p.next(10.0, t.tracks) { t.isStable(it) })
+        assertEquals(first.id, p.next(30.0, t.tracks) { t.isStable(it) }?.id)
+    }
+
+    @Test fun aBlankAnswerIsQuietNotAFailure() {
+        // The engine now hands the blank text back; the team lands it as "unsure" (silent) and moves on.
+        assertNull(DescriberAnswer.name(""))
+        val t = UnknownTracker()
+        repeat(3) { t.update(listOf(middle), listOf(toilet)) }
+        val id = t.tracks[0].id
+        t.markAsked(id)
+        assertEquals(UnknownTracker.Landing.LANDED, t.land(DescriberAnswer.name(""), id))
+        assertTrue(t.visible().isEmpty())
+        assertNull(TeamAskPlanner().next(100.0, t.tracks) { t.isStable(it) })   // not asked again
+    }
+
+    @Test fun aSkippedSelfTestIsTriedAgainAMinuteLaterTheSameLaunch() {
+        val g = SelfTestGate()
+        assertTrue(g.tryStart(0.0))
+        assertFalse(g.tryStart(3.0))                       // once per launch
+        g.skipped(5.0)                                     // too hot just now
+        assertFalse(g.tryStart(30.0))
+        assertTrue(g.tryStart(65.0))
+        assertFalse(g.tryStart(200.0))
+    }
+
+    @Test fun aThingThatLeftIsRememberedWhereItWasLastSeen() {
+        val t = UnknownTracker()
+        val h0 = Heading.yaw(0.0); val h10 = Heading.yaw(0.17); val h25 = Heading.yaw(0.44)
+        repeat(3) { t.update(listOf(middle), listOf(toilet), heading = h0) }
+        t.markAsked(t.tracks[0].id, heading = h0); t.land("toilet", t.tracks[0].id, heading = h0)
+        t.update(listOf(middle), listOf(null), heading = h10)       // last seen 10 degrees on
+        repeat(5) { t.update(emptyList(), heading = h10) }
+        repeat(2) { t.update(listOf(middle), listOf(toilet), heading = h25) }   // 15 degrees from where last seen
+        assertEquals("toilet", t.tracks.first().name)
+    }
+
+    @Test fun aPlaceThe601NamedInTheLastSecondIsNotANewUnknown() {
+        val r = RecentSpotterBoxes()
+        val cup = Box(0.4, 0.4, 0.1, 0.1)
+        r.add(listOf(cup), 0.0)
+        r.add(emptyList(), 0.3)                            // the 601 lost it under its threshold for a frame
+        assertTrue(TeamGeometry.unknownCandidates(listOf(cup), r.within(0.5)).isEmpty())
+        r.add(emptyList(), 1.2)
+        assertEquals(listOf(cup), TeamGeometry.unknownCandidates(listOf(cup), r.within(1.2)))
+    }
+}

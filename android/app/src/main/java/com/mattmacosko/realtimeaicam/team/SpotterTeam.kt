@@ -52,9 +52,11 @@ class SpotterTeam(
         /** The describer sees the crop at this long side, like the iPhone. */
         const val CROP_LONG_SIDE = 384
 
-        /** Whether the team may run on this phone right now: English object names and a vision model on the phone. */
-        fun isAvailable(context: Context, objectNamesLanguage: String): Boolean {
-            if (objectNamesLanguage != "en") return false
+        /** The describer answers in English: the team waits for English object names (never a mixed-language line). */
+        fun namesInEnglish(objectNamesLanguage: String) = objectNamesLanguage == "en"
+
+        /** A vision model is on this phone. Reads the disk (may copy the model out of the APK once): background only. */
+        fun modelOnPhone(context: Context): Boolean {
             val engine = NarratorEngine.get(context)
             return engine.isSupportedPhone && engine.hasAnyModel()
         }
@@ -73,6 +75,8 @@ class SpotterTeam(
     private var busy = false
     private var lastCheck = 0.0
     private var spotterBoxes: List<Box> = emptyList()
+    /** The 601's boxes over the last second: a place it named that recently is still its own (no double names). */
+    private val recentSpotter = RecentSpotterBoxes()
     private val tracker = UnknownTracker()
     private val planner = TeamAskPlanner()
     private var usedDescriber = false
@@ -98,7 +102,7 @@ class SpotterTeam(
     /** The 601's current (tracked) boxes. Any thread. */
     fun setSpotter(detections: List<Detection>) {
         val boxes = detections.filter { it.source == DetectionSource.SPOTTER }.map { it.rect.toBox() }
-        synchronized(lock) { spotterBoxes = boxes }
+        synchronized(lock) { spotterBoxes = boxes; recentSpotter.add(boxes, now()) }
     }
 
     /**
@@ -146,7 +150,8 @@ class SpotterTeam(
             this.level = level
             outlinerWanted = want
             val haveFile = want && outliner == null && !outlinerLoading && OutlinerModel.installedFile(appContext) != null
-            if (want && outliner == null && !outlinerLoading && !haveFile) needDownload = true
+            // Ask for the download only when it would do something (not while one runs or waits out its back-off).
+            if (want && outliner == null && !outlinerLoading && !haveFile && !OutlinerModel.isWaiting) needDownload = true
             load = haveFile
             if (load) outlinerLoading = true
             release = if (!want) outliner else null
@@ -158,7 +163,7 @@ class SpotterTeam(
             TeamLog.log("event" to "outliner_release", "level" to level.raw)
         }
         if (needDownload) {
-            OutlinerModel.requestForQuality(appContext) {
+            OutlinerModel.requestForQuality(appContext, this) {
                 // Here now: the self-test times one frame first (over 250 ms caps the phone at FAST), then load.
                 PhoneSelfTest.checkOutliner(appContext)
                 setLevel(PhoneLevels.level)
@@ -215,12 +220,14 @@ class SpotterTeam(
         synchronized(lock) {
             generation++
             tracker.reset()
+            recentSpotter.clear()
             planner.reset()
         }
         onUpdate?.invoke(emptyList())
     }
 
     fun stop() {
+        OutlinerModel.cancel(this)
         gyro.setOn(false)
         executor.execute { embedder?.close(); embedder = null }
         val old: Outliner?
@@ -282,17 +289,18 @@ class SpotterTeam(
         if (!embedderTried) { embedderTried = true; embedder = LookEmbedder.load(appContext) }
         val em = embedder
 
+        // Phase 1, under the lock (cheap): what is unknown, what moved, and which boxes need a look made.
+        // The 601's camera thread takes this lock every frame, so nothing slow runs inside it (12/23 review).
         val spotter: List<Box>
         val candidates: List<Box>
         var trimmed: OutlineTrim.Result? = null
-        val tracks: List<UnknownTracker.Track>
-        val stable: List<UnknownTracker.Track>
-        val ask: UnknownTracker.Track?
         var moved = false
-        var forgotten = 0
+        val wantLook: List<Boolean>
         synchronized(lock) {
             if (gen != generation) return
-            spotter = spotterBoxes
+            // The 601's boxes now and over the last second: a thing it named a moment ago and lost for a frame is
+            // still its own, not a new unknown said a second time.
+            spotter = (spotterBoxes + recentSpotter.within(now())).distinct()
             if (outlined != null) {
                 if (this.outliner != null) {
                     // The first live frame is not counted (it can still be slow after the warm-up).
@@ -316,29 +324,44 @@ class SpotterTeam(
             lastSceneLook = sceneLook
             // An unknown the 601 now sits on is the 601's: forget it.
             tracker.drop { TeamGeometry.isKnown(it, spotter) }
-            // Each box's look: the embedding (LookEmbedder) when it loaded, else the colour grid. The embedding is
-            // made only where it is needed (a box on a named thing, on one with a question out, or where an answer
-            // just left), at most MAX_LOOKS_PER_CHECK a check, like the iPhone.
+            // The embedding is made only where it is needed (a box on a named thing, on one with a question out, or
+            // where an answer just left), at most MAX_LOOKS_PER_CHECK a check, like the iPhone.
             val tracks0 = tracker.tracks
             var budget = MAX_LOOKS_PER_CHECK
-            val looks = candidates.map { b ->
-                if (em == null) return@map thumb?.look(b)
+            wantLook = candidates.map { b ->
                 val needed = tracks0.any { (it.answered || it.asked) && TeamGeometry.iou(it.rect, b) >= tracker.matchIoU } ||
                     tracker.hasRecentAt(b)
-                if (needed && budget > 0) { budget--; em.look(upright, b) } else null
+                if (em != null && needed && budget > 0) { budget--; true } else false
             }
+        }
+
+        // Phase 2, outside the lock (the team's own thread): the looks.
+        val looks = candidates.mapIndexed { i, b -> if (em == null) thumb?.look(b) else if (wantLook[i]) em.look(upright, b) else null }
+
+        // Phase 3, under the lock: the tracker and the next question. A box whose crop would be under 48 px is never
+        // asked (it would stay asked-but-unanswered: 12/23 review).
+        val tracks: List<UnknownTracker.Track>
+        val stable: List<UnknownTracker.Track>
+        val ask: UnknownTracker.Track?
+        var forgotten = 0
+        val fw = upright.width; val fh = upright.height
+        synchronized(lock) {
+            if (gen != generation) return
             tracker.update(candidates, looks, now(), heading)
             forgotten = tracker.lastForgotten
             tracks = tracker.tracks
             stable = tracker.visible()
-            ask = planner.next(now(), tracks) { tracker.isStable(it) }
+            ask = planner.next(now(), tracks) { tracker.isStable(it) && OutlineTrim.croppable(it.rect, fw, fh) }
             if (ask != null) {
                 planner.began(ask.id)
-                // The look of what the describer is shown: its answer is only for that.
-                val askedLook = if (em != null) em.look(upright, ask.rect) else thumb?.look(ask.rect)
-                tracker.markAsked(ask.id, sceneLook, heading, askedLook)
+                tracker.markAsked(ask.id, sceneLook, heading, if (em == null) thumb?.look(ask.rect) else null)
                 usedDescriber = true
             }
+        }
+        // The look of what the describer is shown (its answer is only for that), made outside the lock.
+        if (ask != null && em != null) {
+            val askedLook = em.look(upright, ask.rect)
+            synchronized(lock) { if (gen == generation) tracker.setAskedLook(ask.id, askedLook) }
         }
 
         val ms = Math.round(elapsed * 1000)
@@ -356,7 +379,8 @@ class SpotterTeam(
             val wrote = writeCrop(upright, TeamGeometry.cropRect(ask.rect))
             if (upright !== frame) upright.recycle()
             if (!wrote) {
-                synchronized(lock) { planner.finished(now(), 0.0, false) }
+                // The crop couldn't be made: not asked after all, tried again after the planner's back-off.
+                synchronized(lock) { tracker.unask(ask.id); planner.failed(now()) }
                 return
             }
             askDescriber(ask, gen, if (trimmed != null) "outline" else "weak601")
@@ -399,7 +423,9 @@ class SpotterTeam(
             // Asked before a reset: the question is over, but its answer belongs to things that are gone.
             if (gen != generation) { planner.finishedStale(); return }
             if (reply == null) {
-                // No model, or it failed: the spotter carries on alone; tried again after 30 s doubling to 5 min.
+                // No model, or it failed: the spotter carries on alone; the thing is asked again after 30 s doubling
+                // to 5 min (it is no longer "asked", so it is not stuck waiting for an answer that never comes).
+                tracker.unask(track.id)
                 planner.failed(now())
                 val failures = planner.failures
                 TeamLog.log("event" to "describer_unavailable", "failures" to failures)

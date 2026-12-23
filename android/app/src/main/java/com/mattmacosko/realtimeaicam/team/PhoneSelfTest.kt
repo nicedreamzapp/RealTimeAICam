@@ -68,7 +68,15 @@ object PhoneSelfTest {
     private const val SPOTTER_RUNS = 8
     private const val PHOTO = "speedcheck.jpg"
 
-    @Volatile private var startedThisLaunch = false
+    /** Once per launch; a test skipped as unfair is tried again a minute later the same launch (12/23 review). */
+    private val gate = SelfTestGate()
+    /**
+     * True while the 601 is being timed on the bundled photo: the live 601 pauses for those few hundred ms, so the
+     * test times this phone's 601, not half of it shared with the camera's (12/23 review: capable phones measured
+     * under 20 fps and stored BASIC).
+     */
+    @Volatile var timingSpotter = false
+        private set
     @Volatile private var outlinerCheckedThisLaunch = false
     /** Debug builds: measure again now even if nothing changed (adb `-e phoneSelfTestAgain 1`). */
     @Volatile var measureAgain = false
@@ -100,11 +108,14 @@ object PhoneSelfTest {
      * phone is measured in the background. Never at app launch.
      */
     fun startIfNeeded(context: Context, config: DetectorConfig) {
-        synchronized(this) {
-            if (startedThisLaunch) return
-            startedThisLaunch = true
-        }
+        if (!gate.tryStart(SystemClock.elapsedRealtime() / 1000.0)) return
         val app = context.applicationContext
+        // Everything from here reads the disk (the stored result, whether a model is on the phone, which can mean
+        // copying it out of the APK the first time): never on the camera thread (12/23 review).
+        Thread({ startOffCamera(app, config) }, "phone-self-test").apply { priority = Thread.NORM_PRIORITY - 1 }.start()
+    }
+
+    private fun startOffCamera(app: Context, config: DetectorConfig) {
         PhoneLevels.forcedLevel?.let { TeamLog.log("event" to "phone_level", "level" to it.raw, "source" to "forced (adb phoneLevel)") }
         val saved = stored(app)
         val old = if (measureAgain) null else saved
@@ -115,16 +126,15 @@ object PhoneSelfTest {
             return
         }
         PhoneLevels.setTesting(true)
-        Thread({
-            val result = try { measure(app, config) } catch (t: Throwable) { Log.w("PhoneSelfTest", "failed", t); null }
-            if (result != null) PhoneLevels.adopt(result) else if (saved != null) PhoneLevels.adopt(saved)
-            PhoneLevels.setTesting(false)
-            if (result?.level == PhoneLevel.QUALITY && result.outlinerMs == null) {
-                // The outliner's first QUALITY need: fetch it, time it when it lands.
-                OutlinerModel.requestForQuality(app) { checkOutliner(app) }
-                checkOutliner(app)   // already downloaded before (a re-test after an update)
-            }
-        }, "phone-self-test").apply { priority = Thread.NORM_PRIORITY - 1 }.start()
+        val result = try { measure(app, config) } catch (t: Throwable) { Log.w("PhoneSelfTest", "failed", t); null }
+        if (result != null) PhoneLevels.adopt(result) else if (saved != null) PhoneLevels.adopt(saved)
+        PhoneLevels.setTesting(false)
+        if (result == null) gate.skipped(SystemClock.elapsedRealtime() / 1000.0)   // try again in a minute
+        if (result?.level == PhoneLevel.QUALITY && result.outlinerMs == null) {
+            // The outliner's first QUALITY need: fetch it, time it when it lands.
+            OutlinerModel.requestForQuality(app, PhoneSelfTest) { checkOutliner(app) }
+            checkOutliner(app)   // already downloaded before (a re-test after an update)
+        }
     }
 
     private fun fairMoment(context: Context): Boolean =
@@ -219,6 +229,8 @@ object PhoneSelfTest {
             val canvas = Canvas(lb)
             val paint = Paint(Paint.FILTER_BITMAP_FLAG)
             val times = ArrayList<Double>()
+            timingSpotter = true
+            Thread.sleep(150)   // let a live 601 pass already running finish
             for (i in 0..SPOTTER_RUNS) {   // the first run warms the model up and is not counted
                 val t = SystemClock.elapsedRealtimeNanos()
                 canvas.drawColor(Color.BLACK)
@@ -233,6 +245,7 @@ object PhoneSelfTest {
         } catch (t: Throwable) {
             return null
         } finally {
+            timingSpotter = false
             detector.close()
         }
     }
@@ -285,6 +298,7 @@ object PhoneSelfTest {
                 engine.select(engine.loadedLevel ?: ModelPicker.level(context, PhotoKind.SCENE))
                 val started = SystemClock.elapsedRealtime()
                 val cold = engine.nameObject(file, DescriberAnswer.SYSTEM, DescriberAnswer.QUESTION)
+                    ?.takeIf { it.answer.isNotBlank() }   // a blank answer is no timing of a working model
                     ?: return@runFor DescriberTiming.None
                 val load = max(0.0, (SystemClock.elapsedRealtime() - started) / 1000.0 - cold.seconds)
                 var warm = cold

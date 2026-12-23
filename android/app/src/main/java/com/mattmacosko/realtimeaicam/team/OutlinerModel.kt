@@ -36,7 +36,8 @@ object OutlinerModel {
     @Volatile private var downloading = false
     @Volatile private var lastTry = 0L
     @Volatile private var failuresInARow = 0
-    private val listeners = ArrayList<() -> Unit>()
+    /** One callback per owner (a team, the self-test), removed when the owner stops (12/23 review). */
+    private val listeners = ReadyCallbacks()
 
     /** The model file, when every file in the manifest is here at its size. */
     fun installedFile(context: Context): File? {
@@ -57,19 +58,30 @@ object OutlinerModel {
             (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
     }
 
+    private fun retryWaitMs() = if (failuresInARow == 0) 0L else minOf(MAX_RETRY_MS, FIRST_RETRY_MS shl minOf(16, failuresInARow - 1))
+
+    /** A download is running, or the last try is still inside its back-off: asking now would do nothing. */
+    val isWaiting: Boolean
+        get() = synchronized(this) {
+            downloading || (lastTry != 0L && SystemClock.elapsedRealtime() - lastTry < retryWaitMs())
+        }
+
+    /** [owner] stopped: its ready-callback is dropped (it must not keep a stopped team alive). */
+    fun cancel(owner: Any) = listeners.remove(owner)
+
     /**
      * The phone is at QUALITY and wants the outliner: start the download if it isn't here, isn't already coming
-     * and the last try wasn't just now. [whenReady] runs (on the download thread) once it is in place.
+     * and the last try wasn't just now. [whenReady] runs (on the download thread) once it is in place; one per
+     * [owner], replaced by a later ask, dropped by [cancel].
      */
-    fun requestForQuality(context: Context, whenReady: (() -> Unit)? = null) {
+    fun requestForQuality(context: Context, owner: Any, whenReady: (() -> Unit)? = null) {
         val app = context.applicationContext
         if (installedFile(app) != null) return
         synchronized(this) {
-            if (whenReady != null) listeners.add(whenReady)
+            if (whenReady != null) listeners.put(owner, whenReady)
             if (downloading) return
             val now = SystemClock.elapsedRealtime()
-            val wait = if (failuresInARow == 0) 0L else minOf(MAX_RETRY_MS, FIRST_RETRY_MS shl minOf(16, failuresInARow - 1))
-            if (lastTry != 0L && now - lastTry < wait) return
+            if (lastTry != 0L && now - lastTry < retryWaitMs()) return
             lastTry = now
             if (!allowed(app)) {
                 failuresInARow++
@@ -85,7 +97,7 @@ object OutlinerModel {
             synchronized(this) {
                 downloading = false
                 failuresInARow = if (ok) 0 else failuresInARow + 1
-                done = if (ok) listeners.toList().also { listeners.clear() } else emptyList()
+                done = if (ok) listeners.drain() else emptyList()
             }
             TeamLog.log("event" to "outliner_download", "state" to if (ok) "ready" else "failed",
                 "s" to (SystemClock.elapsedRealtime() - t0) / 1000.0)

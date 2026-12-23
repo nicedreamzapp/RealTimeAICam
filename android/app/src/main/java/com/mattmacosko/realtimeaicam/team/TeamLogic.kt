@@ -318,7 +318,7 @@ class UnknownTracker {
         }
         for (t in list) {
             val look = t.look
-            if (t.misses > maxMisses && t.answered && !t.needsRecheck && look != null) recent.add(Recent(t.rect, t.name, look, time, t.namedHeading ?: heading))
+            if (t.misses > maxMisses && t.answered && !t.needsRecheck && look != null) recent.add(Recent(t.rect, t.name, look, time, t.lastHeading ?: t.namedHeading))
         }
         recent.removeAll { time - it.time > rememberSeconds }
         list.removeAll { it.misses > maxMisses }
@@ -356,6 +356,26 @@ class UnknownTracker {
             t.recheckWaits += 1
             if (t.recheckWaits > maxRecheckWaits) forget(t)
         }
+    }
+
+    /**
+     * The question about this track could not go out (its crop couldn't be made) or the describer failed: it is
+     * no longer "asked", so it is asked again once the planner's back-off allows (12/23 review: it used to stay
+     * asked-but-unanswered forever and was never named).
+     */
+    fun unask(id: Long) {
+        val t = list.firstOrNull { it.id == id } ?: return
+        if (t.answered) return
+        t.asked = false; t.askedLook = null; t.askedRect = null; t.askedScene = null; t.askedHeading = null
+        t.missedSinceAsked = false
+    }
+
+    /** The look of what the describer is shown, made outside the lock after [markAsked]. */
+    fun setAskedLook(id: Long, look: Look?) {
+        val t = list.firstOrNull { it.id == id } ?: return
+        if (!t.asked || t.answered || look == null) return
+        t.lastLook = look
+        t.askedLook = look
     }
 
     /** Whether an answer that just left sits at [b] (so a new box there needs its look made). */
@@ -634,4 +654,53 @@ object DescriberAnswer {
         out.add(cur.toString())
         return out
     }
+}
+
+/**
+ * The 601's boxes over the last second (12/23 review: a 601 object flickering under its threshold for a frame or two
+ * also became a team unknown and was said twice). A place the 601 named within [keepSeconds] still counts as the 601's.
+ */
+class RecentSpotterBoxes(private val keepSeconds: Double = 1.0) {
+    private val seen = ArrayList<Pair<Double, List<Box>>>()
+
+    fun add(boxes: List<Box>, now: Double) {
+        seen.add(now to boxes)
+        seen.removeAll { now - it.first > keepSeconds }
+    }
+
+    /** Every 601 box seen in the last [keepSeconds] before [now]. */
+    fun within(now: Double): List<Box> = seen.filter { now - it.first <= keepSeconds }.flatMap { it.second }
+
+    fun clear() = seen.clear()
+}
+
+/**
+ * Who waits for the outliner download (12/23 review: a callback was added on every 3 s ask, about 1,200 an hour,
+ * each holding a stopped team). One callback per owner, replaced not added, and removed when the owner stops.
+ */
+class ReadyCallbacks {
+    private val byOwner = LinkedHashMap<Any, () -> Unit>()
+
+    @Synchronized fun put(owner: Any, cb: () -> Unit) { byOwner[owner] = cb }
+    @Synchronized fun remove(owner: Any) { byOwner.remove(owner) }
+    @Synchronized fun size() = byOwner.size
+    /** All callbacks, once; the list is empty afterwards. */
+    @Synchronized fun drain(): List<() -> Unit> = byOwner.values.toList().also { byOwner.clear() }
+}
+
+/**
+ * When the phone self-test may start (12/23 review): once per launch, but a test skipped because the moment was not
+ * fair (hot, Battery Saver, in the background) is tried again [retrySeconds] later the same launch.
+ */
+class SelfTestGate(private val retrySeconds: Double = 60.0) {
+    private var started = false
+    private var notBefore = 0.0
+
+    @Synchronized fun tryStart(now: Double): Boolean {
+        if (started || now < notBefore) return false
+        started = true
+        return true
+    }
+
+    @Synchronized fun skipped(now: Double) { started = false; notBefore = now + retrySeconds }
 }
