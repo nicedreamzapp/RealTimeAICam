@@ -132,7 +132,7 @@ struct OutlinerDownloadTests {
     func downloader() -> OutlinerDownloader {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [FakeModelServer.self]
-        return OutlinerDownloader(base: base, root: root, session: URLSession(configuration: config))
+        return OutlinerDownloader(base: base, root: root, session: URLSession(configuration: config), onWiFi: { true })
     }
 
     @Test func installsAVerifiedCopyInOneMove() async throws {
@@ -244,7 +244,56 @@ struct OutlinerDownloadTests {
         #expect(!OutlinerStore.isInstalled(root: root))
     }
 
+    @Test func offWiFiItWaitsWithoutFailingAndStartsWhenWiFiComesBack() async {
+        serve()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FakeModelServer.self]
+        let wifi = WiFiFlag()
+        let d = OutlinerDownloader(base: base, root: root, session: URLSession(configuration: config), onWiFi: { wifi.on })
+        #expect(await d.fetchIfWanted(level: .quality, outlinerOff: false) == .waitingForWiFi)
+        #expect(FakeModelServer.asked(host).isEmpty)
+        let p = await d.pause
+        #expect(p.failures == 0 && p.retryAfter == nil)
+        #expect(await d.isWaitingForWiFi)
+        wifi.on = true
+        await d.wifiCameBack()
+        #expect(OutlinerStore.isInstalled(root: root))
+        #expect(await !d.isWaitingForWiFi)
+    }
+
+    @Test func aCopyThatChecksOutButWontLoadIsKeptAndNotFetchedAgainThisVersion() async throws {
+        serve()
+        #expect(await downloader().fetchIfWanted(level: .quality, outlinerOff: false) == .installed)
+        #expect(OutlinerStore.verifyInstalled(root: root))
+        let defaults = try #require(UserDefaults(suiteName: "outliner-test-\(UUID().uuidString)"))
+        #expect(OutlinerStore.isUsable(defaults: defaults, appVersion: "1.4.5 (57)"))
+        OutlinerStore.markUnusable(defaults: defaults, appVersion: "1.4.5 (57)")
+        #expect(!OutlinerStore.isUsable(defaults: defaults, appVersion: "1.4.5 (57)"))
+        #expect(OutlinerStore.isUsable(defaults: defaults, appVersion: "1.4.6 (58)"))   // a new app version tries again
+        // Installed (so never fetched again), just not used.
+        let before = FakeModelServer.asked(host).count
+        #expect(await downloader().fetchIfWanted(level: .quality, outlinerOff: false) == nil)
+        #expect(FakeModelServer.asked(host).count == before)
+    }
+
+    @Test func aDamagedCopyFailsTheRecheck() async throws {
+        serve()
+        #expect(await downloader().fetchIfWanted(level: .quality, outlinerOff: false) == .installed)
+        let w = OutlinerStore.installedURL(root: root).appendingPathComponent(Self.weightsName)
+        var bytes = try Data(contentsOf: w); bytes[5] ^= 0xFF; try bytes.write(to: w)
+        #expect(!OutlinerStore.verifyInstalled(root: root))
+    }
+
     @Test func theAppPointsAtOurOwnServer() {
         #expect(OutlinerStore.remoteBase.absoluteString == "https://ineedhemp.com/models/rtcam/outliner-yoloe26s-v1/")
+    }
+}
+
+final class WiFiFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var on: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return value }
+        set { lock.lock(); value = newValue; lock.unlock() }
     }
 }

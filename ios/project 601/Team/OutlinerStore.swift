@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// Where QUALITY's outliner (YOLOE-26s, see Outliner) lives on the phone, and how it gets there (Matt 12/20:
 /// "Download on fast phones only").
@@ -31,7 +32,38 @@ enum OutlinerStore {
 
     /// The compiled model to load, or nil while it is not on the phone.
     static func modelURL(root: URL = root) -> URL? {
-        isInstalled(root: root) ? installedURL(root: root).appendingPathComponent(modelFolderName, isDirectory: true) : nil
+        guard isInstalled(root: root), isUsable() else { return nil }
+        return installedURL(root: root).appendingPathComponent(modelFolderName, isDirectory: true)
+    }
+
+    // MARK: Won't load on this phone
+
+    static let unusableKey = "outlinerUnusableForApp"
+    static var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        return "\(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?"))"
+    }
+
+    /// False when a checked-good copy would not load on this phone with this app version: saliency until the next
+    /// app version (which may carry a model or a Core ML that loads it), never fetched again meanwhile.
+    static func isUsable(defaults: UserDefaults = .standard, appVersion: String = appVersion) -> Bool {
+        defaults.string(forKey: unusableKey) != appVersion
+    }
+
+    static func markUnusable(defaults: UserDefaults = .standard, appVersion: String = appVersion) {
+        defaults.set(appVersion, forKey: unusableKey)
+    }
+
+    /// Every installed file still matches its manifest's size and SHA-256 (a slow check: only after a failed load).
+    static func verifyInstalled(root: URL = root) -> Bool {
+        let folder = installedURL(root: root)
+        guard let manifest = VisionModelStore.readManifest(at: folder) else { return false }
+        return manifest.files.allSatisfy { f in
+            let url = folder.appendingPathComponent(f.name)
+            guard VisionModelStore.fileSize(at: url) == f.size, let want = f.sha256,
+                  let have = try? VisionModelStore.sha256Hex(of: url) else { return false }
+            return have == want.lowercased()
+        }
     }
 
     /// Throws away the installed copy (it would not load), so the next QUALITY need fetches it again.
@@ -77,7 +109,7 @@ actor OutlinerDownloader {
     /// Posted (on any thread) once the outliner is installed and can be loaded.
     nonisolated static let readyNotification = Notification.Name("rtcam.outlinerReady")
 
-    enum Outcome: Equatable { case installed, alreadyInstalled, failed(String) }
+    enum Outcome: Equatable { case installed, alreadyInstalled, failed(String), waitingForWiFi }
 
     private let base: URL
     private let root: URL
@@ -86,9 +118,16 @@ actor OutlinerDownloader {
     private var failures = 0
     private var retryAfter: Date?
 
-    init(base: URL = OutlinerStore.remoteBase, root: URL = OutlinerStore.root, session: URLSession? = nil) {
+    /// Whether the phone is on Wi-Fi now (not cellular, a hotspot or Low Data Mode). Tests pass their own.
+    private let onWiFi: @Sendable () -> Bool
+    /// The last request, fetched again by itself when Wi-Fi comes back.
+    private var waiting: (level: PhoneLevel, outlinerOff: Bool)?
+
+    init(base: URL = OutlinerStore.remoteBase, root: URL = OutlinerStore.root, session: URLSession? = nil,
+         onWiFi: (@Sendable () -> Bool)? = nil) {
         self.base = base
         self.root = root
+        self.onWiFi = onWiFi ?? { WiFiWatch.shared.onWiFi }
         if let session {
             self.session = session
         } else {
@@ -96,7 +135,7 @@ actor OutlinerDownloader {
             config.allowsCellularAccess = false
             config.allowsExpensiveNetworkAccess = false
             config.allowsConstrainedNetworkAccess = false
-            config.waitsForConnectivity = true   // on cellular it waits for Wi-Fi instead of failing at once
+            config.waitsForConnectivity = false   // it is only started on Wi-Fi (WiFiWatch)
             config.timeoutIntervalForRequest = 60
             config.timeoutIntervalForResource = 30 * 60
             self.session = URLSession(configuration: config)
@@ -114,11 +153,22 @@ actor OutlinerDownloader {
         let installed = OutlinerStore.isInstalled(root: root)
         guard !running, OutlinerFetchRules.shouldFetch(level: level, installed: installed, outlinerOff: outlinerOff,
                                                         now: now, retryAfter: retryAfter) else { return nil }
+        // Not on Wi-Fi: no try, no failure, no pause; it starts by itself the moment Wi-Fi comes back.
+        guard onWiFi() else {
+            waiting = (level, outlinerOff)
+            WiFiWatch.shared.onNextWiFi { [weak self] in
+                Task { await self?.wifiCameBack() }
+            }
+            return .waitingForWiFi
+        }
+        waiting = nil
         running = true
         defer { running = false }
         TeamLog.log(["event": "outliner_download", "state": "start", "try": failures + 1])
         let started = Date()
-        let outcome = await fetch()
+        var outcome = await fetch()
+        // A dropped network while the phone still says Wi-Fi is a real failure (pause as usual), so it can't loop.
+        if outcome == .waitingForWiFi && onWiFi() { outcome = .failed("network dropped on Wi-Fi") }
         switch outcome {
         case .installed, .alreadyInstalled:
             failures = 0
@@ -126,6 +176,10 @@ actor OutlinerDownloader {
             TeamLog.log(["event": "outliner_download", "state": "installed",
                          "s": (Date().timeIntervalSince(started) * 10).rounded() / 10])
             NotificationCenter.default.post(name: Self.readyNotification, object: nil)
+        case .waitingForWiFi:
+            // The network went away mid-download: not the server's fault, no pause; on with the next Wi-Fi.
+            waiting = (level, outlinerOff)
+            WiFiWatch.shared.onNextWiFi { [weak self] in Task { await self?.wifiCameBack() } }
         case .failed(let why):
             failures += 1
             // The pause counts from when the try failed, not from when it started.
@@ -139,6 +193,15 @@ actor OutlinerDownloader {
 
     /// The session's settings (tests check it is Wi-Fi only).
     var sessionConfiguration: URLSessionConfiguration { session.configuration }
+
+    /// Wi-Fi is back: fetch what was waiting for it.
+    func wifiCameBack() async {
+        guard let w = waiting else { return }
+        await fetchIfWanted(level: w.level, outlinerOff: w.outlinerOff)
+    }
+
+    /// Something is waiting for Wi-Fi (tests).
+    var isWaitingForWiFi: Bool { waiting != nil }
 
     /// Failures in a row so far and when the next try may start (for tests and the log).
     var pause: (failures: Int, retryAfter: Date?) { (failures, retryAfter) }
@@ -184,6 +247,8 @@ actor OutlinerDownloader {
             return OutlinerStore.isInstalled(root: root) ? .installed : .failed("not complete after install")
         } catch let f as Failure {
             return .failed(f.why)
+        } catch let e as URLError where Self.connectivityCodes.contains(e.code) {
+            return .waitingForWiFi
         } catch {
             return .failed(error.localizedDescription)
         }
@@ -195,6 +260,10 @@ actor OutlinerDownloader {
         values.isExcludedFromBackup = true
         try? u.setResourceValues(values)
     }
+
+    /// Errors that mean "no usable network right now", not a broken server or file.
+    static let connectivityCodes: Set<URLError.Code> = [.notConnectedToInternet, .networkConnectionLost, .dataNotAllowed,
+                                                        .internationalRoamingOff, .callIsActive]
 
     /// A manifest name stays inside the folder: relative, no "..", no empty parts.
     static func isSafe(_ name: String) -> Bool {
@@ -223,5 +292,39 @@ actor OutlinerDownloader {
         if let http = response as? HTTPURLResponse, !(200 ..< 300).contains(http.statusCode) {
             throw Failure("server answered \(http.statusCode) for \(url.lastPathComponent)")
         }
+    }
+}
+
+/// Watches the network path: Wi-Fi (or wired) that is neither expensive (cellular, a hotspot) nor constrained (Low
+/// Data Mode). Calls waiting jobs once when that comes back.
+final class WiFiWatch: @unchecked Sendable {
+    static let shared = WiFiWatch()
+    private let monitor = NWPathMonitor()
+    private let lock = NSLock()
+    private var ok = false
+    private var waiters: [() -> Void] = []
+
+    private init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            let good = path.status == .satisfied && !path.isExpensive && !path.isConstrained
+            guard let self else { return }
+            lock.lock()
+            ok = good
+            let run = good ? waiters : []
+            if good { waiters = [] }
+            lock.unlock()
+            run.forEach { $0() }
+        }
+        monitor.start(queue: DispatchQueue(label: "rtcam.wifiwatch", qos: .utility))
+    }
+
+    var onWiFi: Bool { lock.lock(); defer { lock.unlock() }; return ok }
+
+    /// Runs `job` once, the next time Wi-Fi is there (at once if it is now). Only one waiter is kept.
+    func onNextWiFi(_ job: @escaping () -> Void) {
+        lock.lock()
+        if ok { lock.unlock(); job(); return }
+        waiters = [job]
+        lock.unlock()
     }
 }
