@@ -168,8 +168,11 @@ struct UnknownTracker {
         var askedLook: Look? = nil
         var askedRect: CGRect? = nil
         var askedHeading: Heading? = nil
-        /// Missed a check since it was asked about: the answer may be for something that left.
-        var missedSinceAsk = false
+        /// A look taken since it was asked about did not match the crop that was sent: the answer is for something
+        /// else, whatever later checks show.
+        var lookChangedSinceAsk = false
+        /// Too small to crop for the describer: settled as unsure until the box moves or grows (TeamGeometry).
+        var tooSmall = false
         /// The name must be checked against the thing's look before it is shown or kept.
         var needsRecheck = false
         /// Checks spent waiting for a look while `needsRecheck`.
@@ -234,7 +237,7 @@ struct UnknownTracker {
     /// out, or in the place of an answer that just left. Others don't, so the feature prints stay few.
     func wantsLook(_ boxes: [CGRect]) -> [Bool] {
         boxes.map { b in
-            tracks.contains { ($0.answered || $0.asked) && Self.samePlace($0.rect, b) }
+            tracks.contains { ($0.answered || $0.asked) && !$0.tooSmall && Self.samePlace($0.rect, b) }
                 || recent.contains { Self.samePlace($0.rect, b) }
         }
     }
@@ -285,13 +288,16 @@ struct UnknownTracker {
                 tracks[i].misses = 0
                 tracks[i].lastLook = b.look
                 tracks[i].lastHeading = heading ?? tracks[i].lastHeading
+                if tracks[i].asked && !tracks[i].answered, let asked = tracks[i].askedLook, let look = b.look,
+                   !asked.matches(look) {
+                    tracks[i].lookChangedSinceAsk = true
+                }
                 if tracks[i].hits >= stableHits { tracks[i].confirmed = true }
                 if tracks[i].answered { recheck(i, box: b.rect, look: b.look, heading: heading) }
             } else {
                 tracks[i].misses += 1
                 tracks[i].hits = 0
                 tracks[i].lastLook = nil
-                if tracks[i].asked && !tracks[i].answered { tracks[i].missedSinceAsk = true }
             }
         }
         for t in tracks where t.misses > maxMisses && t.answered && !t.needsRecheck {
@@ -361,16 +367,29 @@ struct UnknownTracker {
         tracks[i].askedLook = look ?? tracks[i].lastLook
         tracks[i].askedRect = tracks[i].rect
         tracks[i].askedHeading = heading ?? tracks[i].lastHeading
-        tracks[i].missedSinceAsk = false
+        tracks[i].lookChangedSinceAsk = false
     }
 
-    /// The describer's answer lands on its track only if the track is still there, was seen on every check since,
-    /// the phone hasn't turned away, and (when a look was taken since) it still looks like the crop that was sent.
+    /// The box was too small to crop for the describer: settled as unsure (not shown, no look taken) until it moves
+    /// or grows enough to be asked about again.
+    mutating func markTooSmall(_ id: UUID) {
+        guard let i = tracks.firstIndex(where: { $0.id == id }) else { return }
+        tracks[i].asked = true
+        tracks[i].answered = true
+        tracks[i].name = nil
+        tracks[i].tooSmall = true
+        tracks[i].namedRect = tracks[i].rect
+    }
+
+    /// The describer's answer lands on its track only if the track is still there, the phone hasn't turned away, and
+    /// no look since (last check or any before it) stopped matching the box that was asked about.
     @discardableResult
     mutating func land(_ name: String?, for id: UUID, heading: Heading? = nil) -> Landing {
         guard let i = tracks.firstIndex(where: { $0.id == id }) else { return .gone }
         let t = tracks[i]
-        var changed = t.missedSinceAsk || turned(from: t.askedHeading, to: heading)
+        // A check or two missed while the describer thought is fine (saliency flickers); a look that stopped matching
+        // at any point since is not, nor is a turned phone.
+        var changed = t.lookChangedSinceAsk || turned(from: t.askedHeading, to: heading)
         if let asked = t.askedLook, let now = t.lastLook, !asked.matches(now) { changed = true }
         if let asked = t.askedRect, Self.movedFar(from: asked, to: t.rect) { changed = true }
         if changed { forget(i); return .thingChanged }

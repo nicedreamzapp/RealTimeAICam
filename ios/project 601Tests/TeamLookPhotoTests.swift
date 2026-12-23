@@ -76,6 +76,32 @@ struct TeamLookPhotoTests {
         #expect(t.track(id)?.name == nil && t.track(id)?.asked == false)
     }
 
+    @Test func theSavedLookIsTheBareBoxNotTheDescribersCropWithItsMargin() throws {
+        // The describer's crop has a 15% margin (TeamGeometry.cropRect); later checks look at the bare box. The saved
+        // look must be the bare box, or a busy background could push the two apart and every answer be thrown away.
+        let bare = try look("TeamLook-bedroom", Self.bed)
+        let margin = try look("TeamLook-bedroom", TeamGeometry.cropRect(Self.bed))
+        let nextCheck = try look("TeamLook-bedroom", Self.bed, shift: CGPoint(x: 0.01, y: 0.01))
+        #expect(Look.distance(bare, nextCheck) <= Look.distance(margin, nextCheck))
+        #expect(bare.matches(nextCheck))
+    }
+
+    @Test func anAnswerLandsForAThingThatHoldsStill() throws {
+        var t = UnknownTracker()
+        t.stableHits = 2
+        let box = CGRect(x: 0.3, y: 0.3, width: 0.4, height: 0.4)
+        let seen = [try look("TeamLook-bedroom", Self.bed), try look("TeamLook-bedroom", Self.bed, shift: CGPoint(x: 0.01, y: 0)),
+                    try look("TeamLook-bedroom", Self.bed, ev: -0.2), try look("TeamLook-bedroom", Self.bed, shift: CGPoint(x: 0, y: 0.01))]
+        t.update(with: [box], looks: [seen[0]]); t.update(with: [box], looks: [seen[1]])
+        let id = t.tracks[0].id
+        t.markAsked(id, look: seen[1])      // the bare box, as SpotterTeam takes it
+        t.update(with: [box], looks: [seen[2]])
+        t.update(with: [box], looks: [seen[3]])
+        #expect(t.land("bed", for: id) == .landed)
+        t.update(with: [box], looks: [seen[0]])
+        #expect(t.track(id)?.name == "bed")
+    }
+
     // MARK: - The camera path
 
     /// A BGRA, IOSurface-backed frame holding `image`, like the camera hands over.

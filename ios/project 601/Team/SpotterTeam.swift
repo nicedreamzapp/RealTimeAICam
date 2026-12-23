@@ -139,8 +139,9 @@ final class SpotterTeam: @unchecked Sendable {
         let release = !want && outliner != nil
         if release { outliner = nil; outlinerSeconds = nil }
         applyAskPace()
+        let wantsMotion = running && level != .basic   // the team runs only at FAST and QUALITY
         lock.unlock()
-        setMotion(running)
+        setMotion(wantsMotion)
         if release { TeamLog.log(["event": "outliner_release", "level": level.rawValue]) }
         if load { loadOutliner() }
     }
@@ -201,11 +202,14 @@ final class SpotterTeam: @unchecked Sendable {
             let keep = made != nil && outlinerWanted && running
             if keep { outliner = made; outlinerSeconds = nil; outlinerFrames = 0; outlineFailures = 0 }
             if made == nil {
-                // The model would not load: saliency for the session, and a downloaded copy is thrown away so the
-                // next QUALITY session fetches it again.
+                // The model would not load: saliency for the session. A downloaded copy that fails its SHA-256 again is
+                // thrown away (fetched clean next time); one that checks out is left alone and the outliner is marked
+                // unusable on this phone until the next app version, so it is never fetched over and over.
                 outlinerFailed = true
                 if OutlinerStore.modelURL() != nil, Bundle.main.url(forResource: Outliner.modelName, withExtension: "mlmodelc") == nil {
-                    OutlinerStore.deleteInstalled()
+                    DispatchQueue.global(qos: .utility).async {
+                        if OutlinerStore.verifyInstalled() { OutlinerStore.markUnusable() } else { OutlinerStore.deleteInstalled() }
+                    }
                 }
             }
             applyAskPace()
@@ -222,6 +226,7 @@ final class SpotterTeam: @unchecked Sendable {
         tracker.reset()
         planner.reset()
         lock.unlock()
+        setMotion(false)   // paused or left: back on with the next frame's level
         DispatchQueue.main.async { [weak self] in self?.onUpdate?([]) }
     }
 
@@ -364,11 +369,13 @@ final class SpotterTeam: @unchecked Sendable {
         if let ask {
             // The crop is copied out of the camera's buffer now; the buffer goes back to the camera at once.
             guard let crop = Self.crop(image, rect: TeamGeometry.cropRect(ask.rect), context: ciContext, minSide: 48) else {
-                lock.lock(); tracker.markAsked(ask.id); planner.finished(now: Self.now(), seconds: 0, hot: false); lock.unlock()
+                // Too small to ask about: settled as unsure (never shown, never takes a look slot) until it grows.
+                lock.lock(); tracker.markTooSmall(ask.id); planner.finishedStale(); lock.unlock()
                 return
             }
-            // The answer is for what this crop shows: its look and where the phone pointed go with the question.
-            let askedLook = Look.of(crop)
+            // The answer is for what this box shows. Its look is taken from the bare box, the same cut every later
+            // check uses (the describer's crop has a margin, which would never compare fairly).
+            let askedLook = Self.crop(image, rect: ask.rect, context: ciContext, minSide: 24).flatMap { Look.of($0) }
             lock.lock(); tracker.markAsked(ask.id, look: askedLook, heading: m?.heading); lock.unlock()
             let proof = TeamLog.proofWanted ? fullImage(pb, orientation: orientation) : nil
             askDescriber(about: ask, crop: crop, proofFrame: proof, spotter: spotter, generation: gen,

@@ -150,20 +150,49 @@ struct TeamStickyNameTests {
         #expect(t.tracks[0].name == nil && !t.tracks[0].asked)
     }
 
-    @Test func anAnswerForAThingThatMissedACheckOrWasTurnedAwayFromIsNotUsed() {
+    @Test func aMissedCheckWhileTheDescriberThinksIsFineIfItStillLooksTheSame() {
         var t = UnknownTracker()
         for _ in 0 ..< 3 { t.update(with: [middle], looks: [toilet]) }
         let id = t.tracks[0].id
         t.markAsked(id, look: toilet)
-        t.update(with: [])                              // missed while the describer thought
-        t.update(with: [middle], looks: [nil])
-        #expect(t.land("toilet", for: id) == .thingChanged)
+        t.update(with: [])                               // saliency flickered
+        t.update(with: [middle], looks: [look(0.9, 0.9, 0.88)])
+        #expect(t.land("toilet", for: id) == .landed)
+    }
 
+    @Test func aLookThatStoppedMatchingAtAnyPointKeepsTheAnswerOff() {
+        var t = UnknownTracker()
+        for _ in 0 ..< 3 { t.update(with: [middle], looks: [toilet]) }
+        let id = t.tracks[0].id
+        t.markAsked(id, look: toilet)
+        t.update(with: [middle], looks: [hairbrush])     // the box slid onto the brush
+        t.update(with: [middle], looks: [nil])           // then a check with no look
+        #expect(t.land("toilet", for: id) == .thingChanged)
+    }
+
+    @Test func anAnswerForAThingTurnedAwayFromIsNotUsed() {
         var u = UnknownTracker()
         let h0 = Heading(x: 0, y: 0, z: 0, w: 1), h40 = Heading(x: 0, y: sin(0.35), z: 0, w: cos(0.35))
         for _ in 0 ..< 3 { u.update(with: [middle], looks: [toilet], heading: h0) }
         u.markAsked(u.tracks[0].id, look: toilet, heading: h0)
         #expect(u.land("toilet", for: u.tracks[0].id, heading: h40) == .thingChanged)
+    }
+
+    @Test func aBoxTooSmallToAskIsSettledAndTakesNoLookUntilItGrows() {
+        var t = UnknownTracker()
+        let tiny = CGRect(x: 0.45, y: 0.45, width: 0.03, height: 0.03)
+        for _ in 0 ..< 3 { t.update(with: [tiny]) }
+        let id = t.tracks[0].id
+        t.markTooSmall(id)
+        #expect(t.visible().isEmpty)
+        #expect(t.wantsLook([tiny]) == [false])
+        #expect(TeamAskPlanner().next(now: 100, tracks: t.tracks, isStable: { t.isStable($0) }) == nil)
+        // It grows (walked up to it): asked again after a few checks.
+        for i in 1 ... 12 {
+            let g = 0.03 + 0.02 * Double(i)
+            t.update(with: [CGRect(x: 0.5 - g / 2, y: 0.5 - g / 2, width: g, height: g)])
+        }
+        #expect(t.tracks.first?.asked == false)
     }
 
     @Test func onlyBoxesOnAnAnswerOrAQuestionWantALook() {
