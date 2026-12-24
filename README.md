@@ -31,6 +31,10 @@ This repo: ⭐ **14** stars · models on Hugging Face: [Vision-Narrator-0.8B-4bi
 
 ### 🆕 New in iPhone 1.4.5 and Android 1.31: Object Detection names more than 601 things
 
+<a href="https://youtu.be/M5WYxwHjRb0"><img src="https://img.youtube.com/vi/M5WYxwHjRb0/maxresdefault.jpg" width="620" alt="Watch the 1.4.5 team update video on YouTube"></a>
+
+**[▶ Watch the 2-minute video on YouTube](https://youtu.be/M5WYxwHjRb0)**: how the three helpers work as a team to name things the app never knew before.
+
 Object Detection used to know exactly 601 kinds of things. Anything else in the room was invisible, and so was anything the detector happened to miss. Now three helpers work as a team, all on the phone:
 
 - **The spotter** (YOLOv8n trained on Google's Open Images) still boxes the 601 things it knows, every frame.
