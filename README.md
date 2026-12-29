@@ -474,3 +474,15 @@ See [LICENSE](LICENSE) for the full text and [NOTICE.md](NOTICE.md) for the name
 <div align="center">
 <sub>© 2026 RealTime AI Camera • Open Source • Privacy-First • Built to be heard</sub>
 </div>
+
+<!-- ND-MORE:START -->
+
+---
+
+### More from Nice Dreamz LLC
+
+This project is one of many open source tools, apps and hardware builds from Nice Dreamz LLC.
+
+**[See every project and app →](https://nicedreamzwholesale.com/software/)** · [This project's page](https://nicedreamzwholesale.com/software/realtimeaicam/) · [Local AI models](https://nicedreamzwholesale.com/software/local-ai-models/) · [Work with me](https://nicedreamzwholesale.com/software/work-with-me/) · [claude-code-local](https://github.com/nicedreamzapp/claude-code-local)
+
+<!-- ND-MORE:END -->
