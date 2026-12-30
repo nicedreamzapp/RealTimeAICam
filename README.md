@@ -18,8 +18,8 @@ a vision-language model on the phone itself, and speaks what they find out loud.
 
 <!-- live-stats:start -->
 
-⭐ **3,987** stars across all my GitHub repos ([github.com/nicedreamzapp](https://github.com/nicedreamzapp)) · ⬇️ **135,790** downloads across all my Hugging Face models ([huggingface.co/divinetribe](https://huggingface.co/divinetribe))<br>
-This repo: ⭐ **15** stars · models on Hugging Face: [Vision-Narrator-0.8B-4bit-mlx](https://huggingface.co/divinetribe/Vision-Narrator-0.8B-4bit-mlx) · [yolov8n-oiv7-coreml](https://huggingface.co/divinetribe/yolov8n-oiv7-coreml) (⬇️ **1,622** of those downloads)
+⭐ **3,988** stars across all my GitHub repos ([github.com/nicedreamzapp](https://github.com/nicedreamzapp)) · ⬇️ **136,664** downloads across all my Hugging Face models ([huggingface.co/divinetribe](https://huggingface.co/divinetribe))<br>
+This repo: ⭐ **15** stars · models on Hugging Face: [Vision-Narrator-0.8B-4bit-mlx](https://huggingface.co/divinetribe/Vision-Narrator-0.8B-4bit-mlx) · [yolov8n-oiv7-coreml](https://huggingface.co/divinetribe/yolov8n-oiv7-coreml) (⬇️ **1,642** of those downloads)
 
 <!-- live-stats:end -->
 
